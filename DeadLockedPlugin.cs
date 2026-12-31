@@ -35,13 +35,13 @@ namespace deadlockShit
         public float Tier3StrafeRadius { get; set; } = 1300f;
 
         [ConVar("dw_deadbots_retreat_pct", Description = "Recent percentage of max health lost that triggers a retreat; 0 disables")]
-        public float RetreatDamagePercent { get; set; } = 5f;
+        public float RetreatDamagePercent { get; set; } = 15f;
 
         [ConVar("dw_deadbots_retreat_interval", Description = "Seconds in which retreat damage is accumulated; 0 disables")]
-        public float RetreatDamageInterval { get; set; } = .7f;
+        public float RetreatDamageInterval { get; set; } = 1f;
 
         [ConVar("dw_deadbots_lane_push_margin", Description = "Progress margin around the tower threshold for switching between lane push and defense")]
-        public float LanePushMarginPercent { get; set; } = 5f;
+        public float LanePushMarginPercent { get; set; } = 2f;
 
         [ConVar("dw_deadbots_melee_enabled", Description = "Enable or disable melee attacks for all bots (1 = enabled, 0 = disabled)")]
         public bool MeleeAttacksEnabled { get; set; } = true;
@@ -175,8 +175,9 @@ namespace deadlockShit
             public float FarmingStartTime = -999f;
             public float MeleeCD = -999f;
             public float NextMeleeDecisionTime = -999f;
-            public float ParryPressUntil = -999f;
             public float NextParryAttemptTime = -999f;
+            public float ParryPressUntil = -999f;
+            public float LastDamageDebugChatTime = -999f;
 
             // --- aim & threat control (Direct CBaseEntity references) ---
             public CBaseEntity? protectedTarget;
@@ -192,6 +193,7 @@ namespace deadlockShit
             public float LastGuardianAssignmentTime = -999f;
             public float TowerRetreatUntil = -999f;
             public CBaseEntity? TowerRetreatTarget;
+            public bool PreserveCombatDuringRetreat;
             public Queue<(float Time, float Damage)> RecentDamage = new();
             public Vector3 SmoothedAimAngles;
             public bool HasSmoothedAimAngles;
@@ -580,6 +582,7 @@ namespace deadlockShit
         private const float LightMeleeInterval = 0.8f;
         private const float HeavyMeleePressTime = 0.6f;
         private const float HeavyMeleeInterval = 1.5f;
+        private const float HeavyMeleeHoldDetectionTime = 0.15f;
 
         private const float LookLineLength = 500f;
         private const float LookLineInterval = 0.1f;
@@ -599,6 +602,7 @@ namespace deadlockShit
         private readonly HashSet<int> _cosmetic1HeldSlots = new();
         private readonly HashSet<int> _radialMenuOpenSlots = new();
         private readonly Dictionary<int, float> _radialMenuToggleTimes = new();
+        private readonly Dictionary<int, float> _meleeButtonHeldSince = new();
         private float _lastLookLineTime = -999f;
 
         private const float BlockHalfWidth = 150f;
@@ -928,14 +932,6 @@ namespace deadlockShit
                     && botstate.threatTarget.Health > 0
                     && GlobalVars.CurTime < botstate.ThreatExpireTime;
 
-                if (hasActiveThreat && now >= botstate.NextParryAttemptTime
-                    && ShouldAttemptParry(pawn, botstate.threatTarget!))
-                {
-                    botstate.NextParryAttemptTime = now + 0.25f;
-                    if (Random.Shared.NextSingle() * 100f < Math.Clamp(ParryChancePercent, 0f, 100f))
-                        botstate.ParryPressUntil = now + 0.25f;
-                }
-
                 bool pushingLane = botstate.directorPushTrooper != null;
                 bool shouldEngageThreat = hasActiveThreat && !pushingLane;
                 if (botstate.mainState == BotMainState.Following && shouldEngageThreat)
@@ -1244,6 +1240,10 @@ namespace deadlockShit
                         }
                     }
                 }
+                if (now < botstate.ParryPressUntil)
+                    botstate.secondaryState |= BotSecState.Parrying;
+                else
+                    botstate.secondaryState &= ~BotSecState.Parrying;
                 ApplyTowerDamageRetreat(pawn, botstate, now);
                 UpdateEnemyStrafeGoal(pawn, botstate);
                 UpdateDirectorPushStrafeGoal(pawn, botstate, now);
@@ -1506,7 +1506,7 @@ namespace deadlockShit
         private void AssignDirectorOrders()
         {
             var ziplineNodes = GetZiplineNodes();
-            var lanePushCandidates = new Dictionary<(int Team, int Lane, int Threshold), CNPC_Trooper[]>();
+            var lanePushCandidates = new Dictionary<(int Team, int Lane, float Threshold), CNPC_Trooper[]>();
             foreach (var state in _botStates.Values)
             {
                 if (state.hasManualOrder) continue;
@@ -1565,11 +1565,14 @@ namespace deadlockShit
                     : laneProgress > pushThreshold + margin;
                 if (shouldPush)
                 {
-                    var key = (bot.TeamNum, state.assignedLane, pushThreshold);
+                    float candidateThreshold = state.directorIsPushingLane
+                        ? retreatThreshold
+                        : pushThreshold + margin;
+                    var key = (bot.TeamNum, state.assignedLane, candidateThreshold);
                     if (!lanePushCandidates.TryGetValue(key, out var candidates))
                     {
                         candidates = GetLanePushCandidates(
-                            bot.TeamNum, state.assignedLane, pushThreshold, ziplineNodes);
+                            bot.TeamNum, state.assignedLane, candidateThreshold, ziplineNodes);
                         lanePushCandidates[key] = candidates;
                     }
                     AssignBotToLanePush(bot, state, guardian.Entity, candidates);
@@ -1667,7 +1670,12 @@ namespace deadlockShit
             state.DirectorPushGoalStartedAt = -1f;
         }
 
-        private void BeginRetreat(CCitadelPlayerPawn bot, BotState state, string reason)
+        private void BeginRetreat(
+            CCitadelPlayerPawn bot,
+            BotState state,
+            string reason,
+            string? chatMessage = null,
+            bool preserveCombat = false)
         {
             var friendlyTower = _director.FindNearestGuardian(bot.TeamNum, bot.Position);
             if (friendlyTower == null) return;
@@ -1677,6 +1685,14 @@ namespace deadlockShit
                 + Random.Shared.NextSingle() * (TowerDamageRetreatMaxDuration - TowerDamageRetreatMinDuration);
             state.TowerRetreatUntil = GlobalVars.CurTime + duration;
             state.TowerRetreatTarget = friendlyTower.Entity;
+            state.PreserveCombatDuringRetreat = preserveCombat;
+
+            if (preserveCombat)
+            {
+                state.secondaryState |= BotSecState.Moving;
+            }
+            else
+            {
             state.mainState = BotMainState.Defending;
             state.orderState = BotOrderState.Bodyguard;
             state.anchorTarget = friendlyTower.Entity;
@@ -1697,16 +1713,17 @@ namespace deadlockShit
             state.OrderIssued = false;
             state.LastOrderTime = -999f;
             state.FalseRun = 0;
+            }
 
             if (!alreadyRetreating)
             {
-                SendBotChatMessage(bot, $"I'm retreating: {reason}.");
+                SendChatMessageAsPlayer(bot, chatMessage ?? $"I'm retreating: {reason}.");
                 string botName = bot.Controller?.PlayerName ?? $"bot {bot.EntityHandle}";
                 Log($"{botName} began retreating toward {GetEntityDisplayName(friendlyTower.Entity)}: {reason}");
             }
         }
 
-        private static void SendBotChatMessage(CCitadelPlayerPawn bot, string text)
+        private static void SendChatMessageAsPlayer(CCitadelPlayerPawn bot, string text)
         {
             var controller = bot.Controller;
             if (controller == null) return;
@@ -1745,7 +1762,8 @@ namespace deadlockShit
 
             state.RecentDamage.Clear();
             BeginRetreat(bot, state,
-                $"{recentDamagePercent:F1}% damage in {interval:F1}s (threshold {thresholdPercent:F1}%)");
+                $"{recentDamagePercent:F1}% damage in {interval:F1}s (threshold {thresholdPercent:F1}%)",
+                preserveCombat: true);
         }
 
         private void ApplyTowerDamageRetreat(CCitadelPlayerPawn bot, BotState state, float now)
@@ -1754,6 +1772,7 @@ namespace deadlockShit
             {
                 state.TowerRetreatUntil = -999f;
                 state.TowerRetreatTarget = null;
+                state.PreserveCombatDuringRetreat = false;
                 return;
             }
 
@@ -1766,6 +1785,12 @@ namespace deadlockShit
                 state.protectedTarget = state.TowerRetreatTarget;
                 state.OrderIssued = false;
                 state.LastOrderTime = -999f;
+            }
+
+            if (state.PreserveCombatDuringRetreat)
+            {
+                state.secondaryState |= BotSecState.Moving;
+                return;
             }
 
             state.mainState = BotMainState.Defending;
@@ -1907,8 +1932,14 @@ namespace deadlockShit
             {
                 var baseCmd = cmd.Base ??= new CBaseUserCmdPB();
                 var buttons = baseCmd.ButtonsPb ??= new CInButtonStatePB();
-                buttons.Buttonstate1 |= (ulong)InputButton.Attack2;
+                buttons.Buttonstate1 |= (ulong)InputButton.AbilityHeld;
+                state.secondaryState |= BotSecState.Parrying;
             }
+            else
+            {
+                state.secondaryState &= ~BotSecState.Parrying;
+            }
+
         }
 
         public override void OnClientDisconnect(ClientDisconnectedEvent args)
@@ -1916,6 +1947,52 @@ namespace deadlockShit
             _cosmetic1HeldSlots.Remove(args.Slot);
             _radialMenuOpenSlots.Remove(args.Slot);
             _radialMenuToggleTimes.Remove(args.Slot);
+            _meleeButtonHeldSince.Remove(args.Slot);
+        }
+
+        public override void OnAbilityAttempt(AbilityAttemptEvent args)
+        {
+            var attacker = args.Controller?.GetHeroPawn();
+            if (attacker == null || !attacker.IsValid)
+            {
+                _meleeButtonHeldSince.Remove(args.PlayerSlot);
+                return;
+            }
+
+            if (!args.IsHeld(InputButton.Weapon1))
+            {
+                _meleeButtonHeldSince.Remove(args.PlayerSlot);
+                return;
+            }
+
+            float now = GlobalVars.CurTime;
+            if (!_meleeButtonHeldSince.TryGetValue(args.PlayerSlot, out float heldSince))
+            {
+                _meleeButtonHeldSince[args.PlayerSlot] = now;
+                return;
+            }
+
+            // A short press resolves as light melee. Sustained Weapon1 input is
+            // the observable charge signal before player_used_ability fires.
+            if (now - heldSince < HeavyMeleeHoldDetectionTime)
+                return;
+
+            foreach (var state in _botStates.Values)
+            {
+                var bot = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.botHandle);
+                if (bot == null || !bot.IsValid || bot.TeamNum == attacker.TeamNum
+                    || now < state.NextParryAttemptTime
+                    || !IsEnemyVisibleForParry(bot, attacker))
+                    continue;
+
+                state.NextParryAttemptTime = now + 1f;
+                if (Random.Shared.NextSingle() * 100f >= Math.Clamp(ParryChancePercent, 0f, 100f))
+                    continue;
+
+                SendChatMessageAsPlayer(bot, $"I'm attempting to parry {attacker.Name}!");
+                state.ParryPressUntil = now + 0.1f;
+                state.secondaryState |= BotSecState.Parrying;
+            }
         }
 
         // --------------------------------| HOOKS & EVENTS |-------------------------------- //
@@ -1936,7 +2013,8 @@ namespace deadlockShit
             if (DebugBuddha)
             {
                 bool isTrackedBot = _botStates.ContainsKey(victim.EntityHandle);
-                bool isBotPawn = victim is CCitadelPlayerPawn botPawn
+                var botPawn = victim.As<CCitadelPlayerPawn>();
+                bool isBotPawn = botPawn != null
                     && botPawn.Controller is { } controller
                     && (controller.IsBot || controller.PlayerSteamId == 0);
 
@@ -1944,12 +2022,42 @@ namespace deadlockShit
                     return HookResult.Stop;
             }
 
-            if (victim is CCitadelPlayerPawn damagedBot
+            var damagedBot = victim.As<CCitadelPlayerPawn>();
+            if ( damagedBot != null
                 && _botStates.TryGetValue(victim.EntityHandle, out var damagedBotState))
             {
-                if (IsEnemyTowerObjective(damagedBot, attacker)
-                    || IsEnemyTowerObjective(damagedBot, ev.Info.Inflictor))
-                    BeginRetreat(damagedBot, damagedBotState, "enemy tower damage");
+                /*
+                float damageDebugNow = GlobalVars.CurTime;
+                if (damageDebugNow - damagedBotState.LastDamageDebugChatTime >= 1f)
+                {
+                    SendChatMessageAsPlayer(damagedBot, $"Damage debug: attacker={DescribeDamageSource(attacker)}");
+                    SendChatMessageAsPlayer(
+                        damagedBot,
+                        $"Damage debug: attacker={DescribeDamageSource(attacker)}; " +
+                        $"inflictor={DescribeDamageSource(ev.Info.Inflictor)}; " +
+                        $"ability={DescribeDamageSource(ev.Info.Ability)}; " +
+                        $"originator={DescribeDamageSource(ev.Info.Originator)}; " +
+                        $"damage={ev.Info.Damage:F1}.");
+                    damagedBotState.LastDamageDebugChatTime = damageDebugNow;
+                }*/
+
+                var objectiveSource = new[]
+                    {
+                        attacker,
+                        ev.Info.Inflictor,
+                        ev.Info.Ability,
+                        ev.Info.Originator
+                    }
+                    .FirstOrDefault(source => IsEnemyTowerObjective(damagedBot, source));
+                if (objectiveSource != null)
+                {
+                    string objectiveName = GetEntityDisplayName(objectiveSource);
+                    BeginRetreat(
+                        damagedBot,
+                        damagedBotState,
+                        $"enemy objective damage ({objectiveName})",
+                        $"Enemy objective {objectiveName} hit me. Retreating!");
+                }
 
                 RecordBotDamage(damagedBot, damagedBotState, ev.Info.Damage);
             }
@@ -1958,25 +2066,29 @@ namespace deadlockShit
                 return HookResult.Continue;
             if (IsIgnoredHeroTarget(attacker)) return HookResult.Continue;
 
+            var defendedBot = victim.As<CCitadelPlayerPawn>();
+            var attackerHero = attacker.As<CCitadelPlayerPawn>();
             foreach (var state in _botStates.Values)
             {
-                if (victim is CCitadelPlayerPawn defendedBot
+                if (defendedBot != null
                     && state.botHandle == victim.EntityHandle
                     && state.TowerRetreatUntil <= GlobalVars.CurTime
                     && attacker.TeamNum != victim.TeamNum
                     && (attacker.TeamNum == 2 || attacker.TeamNum == 3))
                 {
-                    if (attacker is CCitadelPlayerPawn hero
+                    if (attackerHero is { } hero
                         && IsDefendingTower(state)
                         && !ShouldDefenderEngageHero(defendedBot, state, hero))
                     {
-                        if (state.threatTarget is CCitadelPlayerPawn currentHero
+                        var currentHero = state.threatTarget?.As<CCitadelPlayerPawn>();
+                        if (currentHero != null
                             && !ShouldDefenderEngageHero(defendedBot, state, currentHero))
                         {
                             state.threatTarget = null;
                             state.ThreatPriority = int.MaxValue;
                             state.ThreatExpireTime = -999f;
-                            if (state.pendingThreatTarget is CCitadelPlayerPawn pendingHero
+                            var pendingHero = state.pendingThreatTarget?.As<CCitadelPlayerPawn>();
+                            if (pendingHero != null
                                 && !ShouldDefenderEngageHero(defendedBot, state, pendingHero))
                             {
                                 state.pendingThreatTarget = null;
@@ -1987,7 +2099,7 @@ namespace deadlockShit
                     else
                     {
                         int priority = _director.GetHostilePriority(attacker.EntityHandle)
-                            ?? (attacker is CCitadelPlayerPawn ? 0 : int.MaxValue - 1);
+                            ?? (attackerHero != null ? 0 : int.MaxValue - 1);
                         SetThreatTarget(state, attacker, priority, GlobalVars.CurTime, 5.0f);
                     }
                 }
@@ -2007,7 +2119,7 @@ namespace deadlockShit
                         if (attacker.EntityHandle == state.botHandle || attacker.EntityHandle == victim.EntityHandle)
                             continue;
 
-                        if (attacker is CCitadelPlayerPawn hero && IsDefendingTower(state))
+                        if (attackerHero is { } hero && IsDefendingTower(state))
                         {
                             var defendingBot = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.botHandle);
                             if (defendingBot != null && defendingBot.IsValid
@@ -2016,11 +2128,63 @@ namespace deadlockShit
                         }
 
                         int priority = _director.GetHostilePriority(attacker.EntityHandle)
-                            ?? (attacker is CCitadelPlayerPawn ? 0 : int.MaxValue - 1);
+                            ?? (attackerHero != null ? 0 : int.MaxValue - 1);
                         SetThreatTarget(state, attacker, priority, GlobalVars.CurTime, 5.0f);
                     }
                 }
             }
+
+            return HookResult.Continue;
+        }
+
+        [GameEventHandler("player_used_ability")]
+        public HookResult OnPlayerUsedAbility(PlayerUsedAbilityEvent args)
+        {
+            /*
+            var pawn = args.Player?.As<CCitadelPlayerPawn>();
+            if (pawn != null)
+            {
+                string annotation = string.IsNullOrWhiteSpace(args.Annotation)
+                    ? "no annotation"
+                    : $"annotation: {args.Annotation}";
+
+                Console.WriteLine($"{pawn.Controller?.PlayerName} used {args.Abilityname}");
+
+                Chat.PrintToChatAll(
+                    $"{pawn.Controller?.PlayerName} used {args.Abilityname} ({annotation}).");
+
+                Console.WriteLine($"{pawn.Controller?.PlayerName} used {args.Abilityname}");
+            }
+
+            
+            if (!string.Equals(args.Annotation, "heavy_melee", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(args.Annotation, "hold_melee", StringComparison.OrdinalIgnoreCase))
+                return HookResult.Continue;
+
+            if (args.Player is not CCitadelPlayerPawn attacker || !attacker.IsValid)
+                return HookResult.Continue;
+
+            float now = GlobalVars.CurTime;
+            foreach (var state in _botStates.Values)
+            {
+                var bot = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.botHandle);
+                if (bot == null || !bot.IsValid || bot.TeamNum == attacker.TeamNum
+                    || now < state.NextParryAttemptTime
+                    || !IsEnemyVisibleForParry(bot, attacker))
+                    continue;
+
+                state.NextParryAttemptTime = now + 1f;
+                if (Random.Shared.NextSingle() * 100f >= Math.Clamp(ParryChancePercent, 0f, 100f))
+                    continue;
+
+                // Parry is Innate 3. Invoke its ability slot directly rather than
+                // sending a generic secondary-attack input.
+                SendChatMessageAsPlayer(bot, $"I'm attempting to parry {attacker.Name}!");
+                int result = bot.ExecuteAbilityBySlot(EAbilitySlot.Innate3);
+                if (result != 0)
+                    Log($"Parry ability failed for {bot.Name} against {attacker.Name}: result {result}");
+            }
+            */
 
             return HookResult.Continue;
         }
@@ -2257,8 +2421,9 @@ namespace deadlockShit
             }
 
             var nextGoal = hostileTarget.Position + state.enemyStrafeAnchorOffset + state.enemyStrafeOrbitOffset;
+            nextGoal = ApplyEnemyTowerForwardLimit(bot, state, nextGoal);
             bool reachedGoal = state.enemyStrafeGoal.HasValue
-                && Vector3.DistanceSquared(bot.Position, nextGoal)
+                && Vector3.DistanceSquared(bot.Position, state.enemyStrafeGoal.Value)
                     <= EnemyStrafeWaypointReachedDistance * EnemyStrafeWaypointReachedDistance;
             bool timedOut = NavGoalTimeout > 0f
                 && state.EnemyStrafeGoalStartedAt >= 0f
@@ -2295,6 +2460,7 @@ namespace deadlockShit
                 }
 
                 nextGoal = hostileTarget.Position + state.enemyStrafeAnchorOffset + state.enemyStrafeOrbitOffset;
+                nextGoal = ApplyEnemyTowerForwardLimit(bot, state, nextGoal);
                 state.EnemyStrafeGoalStartedAt = -1f;
                 state.OrderIssued = false;
                 state.LastOrderTime = -999f;
@@ -2318,6 +2484,9 @@ namespace deadlockShit
                 return;
             }
 
+            if (state.directorPushGoal.HasValue)
+                state.directorPushGoal = ApplyEnemyTowerForwardLimit(bot, state, state.directorPushGoal.Value);
+
             bool reached = state.directorPushGoal.HasValue
                 && Vector3.DistanceSquared(bot.Position, state.directorPushGoal.Value)
                     <= EnemyStrafeWaypointReachedDistance * EnemyStrafeWaypointReachedDistance;
@@ -2334,6 +2503,7 @@ namespace deadlockShit
                     MathF.Cos(angle) * radius,
                     MathF.Sin(angle) * radius,
                     0f);
+                state.directorPushGoal = ApplyEnemyTowerForwardLimit(bot, state, state.directorPushGoal.Value);
                 state.DirectorPushGoalStartedAt = now;
                 state.OrderIssued = false;
                 state.LastOrderTime = -999f;
@@ -2546,21 +2716,35 @@ namespace deadlockShit
         private CNPC_Trooper[] GetLanePushCandidates(
             int teamNum,
             int lane,
-            int pushThreshold,
+            float pushThreshold,
             List<(CBaseEntity Entity, short Lane, float CumulativeDistance)> nodes)
         {
-            var candidates = new List<CNPC_Trooper>();
             var laneTroopers = Entities.ByClass<CNPC_Trooper>()
                 .Where(trooper => trooper.IsValid && !trooper.IsDormant && trooper.Health > 0
                     && trooper.TeamNum == teamNum && trooper.Lane == lane);
+            var eligibleWaves = new List<(List<CNPC_Trooper> Troopers, List<(CNPC_Trooper Trooper, int Progress)> Eligible)>();
             foreach (var wave in GetConnectedTrooperGroups(laneTroopers))
             {
                 if (wave.Count < 2) continue;
-                candidates.AddRange(wave.Where(trooper =>
-                    GetZiplineNodeProgressPercent(trooper.Position, teamNum, nodes) > pushThreshold));
+                var eligible = wave
+                    .Select(trooper => (Trooper: trooper,
+                        Progress: GetZiplineNodeProgressPercent(trooper.Position, teamNum, nodes)))
+                    .Where(item => item.Progress > pushThreshold)
+                    .ToList();
+                if (eligible.Count > 0)
+                    eligibleWaves.Add((wave, eligible));
             }
 
-            return candidates.ToArray();
+            if (eligibleWaves.Count == 0) return Array.Empty<CNPC_Trooper>();
+
+            // Follow the leading connected wave, but choose from its rear half so
+            // bots trail the front line instead of running ahead of it.
+            var frontWave = eligibleWaves
+                .OrderByDescending(item => item.Eligible.Max(candidate => candidate.Progress))
+                .First();
+            var ordered = frontWave.Eligible.OrderBy(candidate => candidate.Progress).ToList();
+            int rearCount = Math.Max(1, (ordered.Count + 1) / 2);
+            return ordered.Take(rearCount).Select(candidate => candidate.Trooper).ToArray();
         }
 
         private static IEnumerable<List<CNPC_Trooper>> GetConnectedTrooperGroups(
@@ -2796,21 +2980,26 @@ namespace deadlockShit
             return true;
         }
 
-        private static bool ShouldAttemptParry(CCitadelPlayerPawn pawn, CBaseEntity enemy)
+        private static bool IsEnemyVisibleForParry(CCitadelPlayerPawn bot, CCitadelPlayerPawn enemy)
         {
-            if (enemy is not CCitadelPlayerPawn enemyPawn || !enemyPawn.IsValid)
+            if (!enemy.IsValid)
                 return false;
 
-            Vector3 towardBot = pawn.Position - enemyPawn.Position;
-            towardBot.Z = 0f;
-            float distanceSquared = towardBot.LengthSquared();
+            Vector3 toEnemy = enemy.Position - bot.Position;
+            toEnemy.Z = 0f;
+            float distanceSquared = toEnemy.LengthSquared();
             if (distanceSquared < 1f || distanceSquared > 200f * 200f)
                 return false;
 
-            float yaw = enemyPawn.EyeAngles.Y * (MathF.PI / 180f);
-            Vector3 facing = new(MathF.Cos(yaw), MathF.Sin(yaw), 0f);
-            towardBot /= MathF.Sqrt(distanceSquared);
-            return Vector3.Dot(facing, towardBot) >= 0.65f;
+            toEnemy /= MathF.Sqrt(distanceSquared);
+            float yaw = bot.ViewAngles.Y * (MathF.PI / 180f);
+            Vector3 viewForward = new(MathF.Cos(yaw), MathF.Sin(yaw), 0f);
+            const float parryFovHalfAngleDegrees = 55f;
+            float minimumFacingDot = MathF.Cos(parryFovHalfAngleDegrees * (MathF.PI / 180f));
+            if (Vector3.Dot(viewForward, toEnemy) < minimumFacingDot)
+                return false;
+
+            return HasLineOfSight(bot, enemy, enemy.EyePosition);
         }
 
         private static bool IsMeleeing(BotSecState state)
@@ -2943,6 +3132,12 @@ namespace deadlockShit
             if (subName.Contains('_'))
                 subName = subName.Substring(subName.LastIndexOf('_') + 1);
             return subName;
+        }
+
+        private static string DescribeDamageSource(CBaseEntity? ent)
+        {
+            if (ent == null || !ent.IsValid) return "None";
+            return $"{ent.DesignerName}/{ent.Classname} team={ent.TeamNum} handle={ent.EntityHandle}";
         }
 
         private void ForceAimAngles(CCitadelUserCmdPB cmd, CCitadelPlayerPawn bot, BotState state, Vector3 lookAt)
