@@ -17,7 +17,7 @@ namespace deadlockShit
         public float NavGoalTimeout { get; set; } = 10f;
 
         [ConVar("dw_deadbots_enemy_strafe_radius", Description = "Distance to circle enemy heroes and bosses")]
-        public float EnemyStrafeRadius { get; set; } = 400f;
+        public float EnemyStrafeRadius { get; set; } = 650f;
 
         [ConVar("dw_deadbots_friendly_strafe_min_duration", Description = "Minimum seconds before choosing another friendly trooper to strafe around")]
         public float FriendlyStrafeMinDuration { get; set; } = 2f;
@@ -26,13 +26,13 @@ namespace deadlockShit
         public float FriendlyStrafeMaxDuration { get; set; } = 5f;
 
         [ConVar("dw_deadbots_tier1_strafe_radius", Description = "Strafe radius around npc_trooper_boss objectives")]
-        public float Tier1StrafeRadius { get; set; } = 520f;
+        public float Tier1StrafeRadius { get; set; } = 700f;
 
         [ConVar("dw_deadbots_tier2_strafe_radius", Description = "Strafe radius around npc_boss_tier2 objectives")]
-        public float Tier2StrafeRadius { get; set; } = 520f;
+        public float Tier2StrafeRadius { get; set; } = 1200f;
 
         [ConVar("dw_deadbots_tier3_strafe_radius", Description = "Strafe radius around npc_barrack_boss objectives")]
-        public float Tier3StrafeRadius { get; set; } = 520f;
+        public float Tier3StrafeRadius { get; set; } = 1300f;
 
         [ConVar("dw_deadbots_retreat_pct", Description = "Recent percentage of max health lost that triggers a retreat; 0 disables")]
         public float RetreatDamagePercent { get; set; } = 5f;
@@ -40,14 +40,29 @@ namespace deadlockShit
         [ConVar("dw_deadbots_retreat_interval", Description = "Seconds in which retreat damage is accumulated; 0 disables")]
         public float RetreatDamageInterval { get; set; } = .7f;
 
+        [ConVar("dw_deadbots_lane_push_margin", Description = "Progress margin around the tower threshold for switching between lane push and defense")]
+        public float LanePushMarginPercent { get; set; } = 5f;
+
         [ConVar("dw_deadbots_melee_enabled", Description = "Enable or disable melee attacks for all bots (1 = enabled, 0 = disabled)")]
         public bool MeleeAttacksEnabled { get; set; } = true;
+
+        [ConVar("dw_deadbots_melee_chance_pct", Description = "Chance percentage for a bot to attempt melee when in combat melee range")]
+        public float MeleeChancePercent { get; set; } = 60f;
+
+        [ConVar("dw_deadbots_heavy_melee_chance_pct", Description = "Chance percentage to choose heavy melee when a bot decides to melee")]
+        public float HeavyMeleeChancePercent { get; set; } = 25f;
+
+        [ConVar("dw_deadbots_parry_chance_pct", Description = "Chance percentage to parry a close, facing hostile hero's apparent heavy melee windup")]
+        public float ParryChancePercent { get; set; } = 70f;
 
         [ConVar("dw_deadbots_senses_aim_smooth", Description = "Aim smoothing time constant in seconds; 0 disables smoothing")]
         public float AimSmoothTime { get; set; } = 0.065f;
 
         [ConVar("dw_deadbots_senses_aim_tolerance", Description = "Maximum aim error in degrees for a bot to count as aiming at its target")]
         public float AimTolerance { get; set; } = 10f;
+
+        [ConVar("dw_deadbots_senses_headaim_pct", Description = "Chance percentage to aim at a target's head instead of its body")]
+        public float HeadAimPercent { get; set; } = 15f;
 
         [ConVar("dw_deadbots_senses_hostile_scan_interval", Description = "Milliseconds between hostile target selections; invalid or removed targets trigger an immediate reselection")]
         public float HostileScanIntervalMs { get; set; } = 700f;
@@ -141,6 +156,7 @@ namespace deadlockShit
             public uint strafeTargetHandle;
             public float EnemyStrafeGoalStartedAt = -1f;
             public CBaseEntity? directorPushTrooper;
+            public bool directorIsPushingLane;
             public float DirectorPushTargetUntil = -1f;
             public Vector3? directorPushGoal;
             public float DirectorPushGoalStartedAt = -1f;
@@ -158,6 +174,9 @@ namespace deadlockShit
             public float LastMeleeTime = -999f;
             public float FarmingStartTime = -999f;
             public float MeleeCD = -999f;
+            public float NextMeleeDecisionTime = -999f;
+            public float ParryPressUntil = -999f;
+            public float NextParryAttemptTime = -999f;
 
             // --- aim & threat control (Direct CBaseEntity references) ---
             public CBaseEntity? protectedTarget;
@@ -178,6 +197,9 @@ namespace deadlockShit
             public bool HasSmoothedAimAngles;
             public float LastAimUpdateTime = -999f;
             public uint AimTargetHandle;
+            public uint AimPartTargetHandle;
+            public float NextAimPartRollTime = -1f;
+            public bool AimAtHead;
             public bool isAimingAtTarget;
             public bool hasLineOfSight;
 
@@ -358,14 +380,18 @@ namespace deadlockShit
                 CBaseEntity guardian,
                 int lane,
                 int attackingTeam)
+                => CountLaneTroopersAttackingGuardian(guardian, lane, attackingTeam) > 0;
+
+            public int CountLaneTroopersAttackingGuardian(
+                CBaseEntity guardian,
+                int lane,
+                int attackingTeam)
             {
-                foreach (var trooper in Entities.ByClass<CNPC_Trooper>())
-                    if (!trooper.IsDormant && trooper.IsValid && trooper.Health > 0
-                        && trooper.TeamNum == attackingTeam && trooper.Lane == lane
-                        && trooper.UsingBossWeapon
-                        && Vector3.DistanceSquared(trooper.Position, guardian.Position) <= 1200f * 1200f)
-                        return true;
-                return false;
+                return Entities.ByClass<CNPC_Trooper>().Count(trooper =>
+                    !trooper.IsDormant && trooper.IsValid && trooper.Health > 0
+                    && trooper.TeamNum == attackingTeam && trooper.Lane == lane
+                    && trooper.UsingBossWeapon
+                    && Vector3.DistanceSquared(trooper.Position, guardian.Position) <= 1200f * 1200f);
             }
 
             private static bool IsLiveTeamEntity(CBaseEntity entity)
@@ -534,6 +560,7 @@ namespace deadlockShit
         private const float FollowResumeDistance = 250f;
         private const float HostileScanRadius = 1800f;
         private const float VeryCloseTargetDistance = 300f;
+        private const float DefenderLowHealthPercent = 30f;
         private const float GuardianAssignmentRefreshInterval = 0.5f;
         private const float EnemyStrafeMinimumRadiusFraction = 0.75f;
         private const float EnemyStrafeSpotMinDuration = 4f;
@@ -616,7 +643,7 @@ namespace deadlockShit
 
             StopDirectorScanning();
             StopLaneProgressScanning();
-            _laneProgressDebugEnabled = true;
+            _laneProgressDebugEnabled = false;
             StopLaneProgressReporting();
             _director.Reset();
 
@@ -750,12 +777,16 @@ namespace deadlockShit
                     botstate.LastHostileSelectionTime = now;
                     var candidate = FindBestHostileTarget(
                         pawn,
-                        botstate.assignedLane >= 0 ? botstate.assignedLane : null);
+                        botstate.assignedLane >= 0 ? botstate.assignedLane : null,
+                        IsDefendingTower(botstate));
                     if (candidate == null)
                     {
                         botstate.pendingThreatTarget = null;
                         botstate.PendingThreatPriority = int.MaxValue;
-                        if (!currentThreatValid)
+                        bool dropDistantDefenderHero = IsDefendingTower(botstate)
+                            && botstate.threatTarget is CCitadelPlayerPawn currentHero
+                            && !ShouldDefenderEngageHero(pawn, botstate, currentHero);
+                        if (!currentThreatValid || dropDistantDefenderHero)
                         {
                             botstate.threatTarget = null;
                             botstate.ThreatPriority = int.MaxValue;
@@ -766,8 +797,13 @@ namespace deadlockShit
                     {
                         int candidatePriority = _director.GetHostilePriority(candidate.EntityHandle)
                             ?? (candidate is CCitadelPlayerPawn ? 0 : int.MaxValue - 1);
+                        bool switchDefenderToTrooper = IsDefendingTower(botstate)
+                            && candidate is CNPC_Trooper
+                            && botstate.threatTarget is CCitadelPlayerPawn currentHero
+                            && !ShouldDefenderEngageHero(pawn, botstate, currentHero);
                         if (!currentThreatValid
-                            || botstate.threatTarget!.EntityHandle == candidate.EntityHandle)
+                            || botstate.threatTarget!.EntityHandle == candidate.EntityHandle
+                            || switchDefenderToTrooper)
                         {
                             SetThreatTarget(botstate, candidate, candidatePriority, now);
                         }
@@ -892,6 +928,14 @@ namespace deadlockShit
                     && botstate.threatTarget.Health > 0
                     && GlobalVars.CurTime < botstate.ThreatExpireTime;
 
+                if (hasActiveThreat && now >= botstate.NextParryAttemptTime
+                    && ShouldAttemptParry(pawn, botstate.threatTarget!))
+                {
+                    botstate.NextParryAttemptTime = now + 0.25f;
+                    if (Random.Shared.NextSingle() * 100f < Math.Clamp(ParryChancePercent, 0f, 100f))
+                        botstate.ParryPressUntil = now + 0.25f;
+                }
+
                 bool pushingLane = botstate.directorPushTrooper != null;
                 bool shouldEngageThreat = hasActiveThreat && !pushingLane;
                 if (botstate.mainState == BotMainState.Following && shouldEngageThreat)
@@ -970,8 +1014,8 @@ namespace deadlockShit
                                     && GlobalVars.CurTime >= botstate.MeleeCD;
 
                                 if (MeleeAttacksEnabled && shouldMelee) {
-                                    if (distToEnemy <= 200f) {
-                                        botstate.secondaryState |= ( distToEnemy <= 80f ) ? BotSecState.LightMeleeing : BotSecState.HeavyMeleeing;
+                                    if (distToEnemy <= 200f && TryChooseCombatMelee(botstate, distToEnemy, now, out var meleeState)) {
+                                        botstate.secondaryState |= meleeState;
                                         botstate.secondaryState &= ~BotSecState.Moving;
                                         botstate.MeleeCD = GlobalVars.CurTime + 3f;
                                     }
@@ -996,11 +1040,10 @@ namespace deadlockShit
                                 float distToEnemy = Vector3.Distance(pawn.Position, botstate.threatTarget!.Position);
                                 if (botstate.directorPushTrooper == null && MeleeAttacksEnabled
                                     && !IsEnemyTowerObjective(pawn, botstate.threatTarget)
-                                    && distToEnemy <= 200f && GlobalVars.CurTime >= botstate.MeleeCD)
+                                    && distToEnemy <= 200f && GlobalVars.CurTime >= botstate.MeleeCD
+                                    && TryChooseCombatMelee(botstate, distToEnemy, now, out var meleeState))
                                 {
-                                    botstate.secondaryState = distToEnemy <= 80f
-                                        ? BotSecState.LightMeleeing
-                                        : BotSecState.HeavyMeleeing;
+                                    botstate.secondaryState = meleeState;
                                     botstate.MeleeCD = GlobalVars.CurTime + 3f;
                                 }
                                 else
@@ -1044,11 +1087,10 @@ namespace deadlockShit
                         float distToEnemy = Vector3.Distance(pawn.Position, botstate.threatTarget!.Position);
                         if (botstate.directorPushTrooper == null
                             && !attackingObjective && MeleeAttacksEnabled
-                            && distToEnemy <= 200f && now >= botstate.MeleeCD)
+                            && distToEnemy <= 200f && now >= botstate.MeleeCD
+                            && TryChooseCombatMelee(botstate, distToEnemy, now, out var meleeState))
                         {
-                            botstate.secondaryState = distToEnemy <= 80f
-                                ? BotSecState.LightMeleeing
-                                : BotSecState.HeavyMeleeing;
+                            botstate.secondaryState = meleeState;
                             botstate.MeleeCD = now + 3f;
                         }
 
@@ -1171,11 +1213,10 @@ namespace deadlockShit
                         float distToEnemy = Vector3.Distance(pawn.Position, botstate.threatTarget!.Position);
                         if (MeleeAttacksEnabled
                             && !IsEnemyTowerObjective(pawn, botstate.threatTarget)
-                            && distToEnemy <= 200f && GlobalVars.CurTime >= botstate.MeleeCD)
+                            && distToEnemy <= 200f && GlobalVars.CurTime >= botstate.MeleeCD
+                            && TryChooseCombatMelee(botstate, distToEnemy, now, out var meleeState))
                         {
-                            botstate.secondaryState = distToEnemy <= 80f
-                                ? BotSecState.LightMeleeing
-                                : BotSecState.HeavyMeleeing;
+                            botstate.secondaryState = meleeState;
                             botstate.MeleeCD = GlobalVars.CurTime + 3f;
                         }
                         else
@@ -1265,6 +1306,7 @@ namespace deadlockShit
                     && state.patrolGoal.HasValue
                         ? state.patrolGoal.Value
                         : state.anchorTarget.Position;
+            targetPos = ApplyEnemyTowerForwardLimit(bot, state, targetPos);
             var dist = Vector3.Distance(bot.Position, targetPos);
 
             if (state.secondaryState.HasFlag( BotSecState.Moving ) )
@@ -1514,7 +1556,14 @@ namespace deadlockShit
                 int laneProgress = _director.GetLaneProgress(bot.TeamNum, state.assignedLane);
                 state.hasDirectorAssignment = true;
                 state.directorAssignmentIgnoredPlayers = IgnorePlayers;
-                if (laneProgress > pushThreshold)
+                float margin = Math.Clamp(LanePushMarginPercent, 0f, 100f);
+                float retreatThreshold = pushThreshold - margin;
+                bool shouldPush = state.directorIsPushingLane
+                    ? retreatThreshold <= 0f
+                        ? laneProgress > 0
+                        : laneProgress >= retreatThreshold
+                    : laneProgress > pushThreshold + margin;
+                if (shouldPush)
                 {
                     var key = (bot.TeamNum, state.assignedLane, pushThreshold);
                     if (!lanePushCandidates.TryGetValue(key, out var candidates))
@@ -1560,6 +1609,7 @@ namespace deadlockShit
                 state.protectedTarget = guardian;
                 return;
             }
+            state.directorIsPushingLane = true;
 
             var currentPushTrooper = state.directorPushTrooper;
             bool validCurrentTarget = currentPushTrooper is CNPC_Trooper currentTrooper
@@ -1611,6 +1661,7 @@ namespace deadlockShit
         private static void ClearDirectorPushTarget(BotState state)
         {
             state.directorPushTrooper = null;
+            state.directorIsPushingLane = false;
             state.DirectorPushTargetUntil = -1f;
             state.directorPushGoal = null;
             state.DirectorPushGoalStartedAt = -1f;
@@ -1649,18 +1700,24 @@ namespace deadlockShit
 
             if (!alreadyRetreating)
             {
-                var controller = bot.Controller;
-                if (controller != null)
-                {
-                    var message = new CCitadelUserMsg_ChatMsg
-                    {
-                        PlayerSlot = controller.Slot,
-                        Text = $"I'm retreating: {reason}.",
-                        AllChat = true
-                    };
-                    NetMessages.Send(message, RecipientFilter.All);
-                }
+                SendBotChatMessage(bot, $"I'm retreating: {reason}.");
+                string botName = bot.Controller?.PlayerName ?? $"bot {bot.EntityHandle}";
+                Log($"{botName} began retreating toward {GetEntityDisplayName(friendlyTower.Entity)}: {reason}");
             }
+        }
+
+        private static void SendBotChatMessage(CCitadelPlayerPawn bot, string text)
+        {
+            var controller = bot.Controller;
+            if (controller == null) return;
+
+            var message = new CCitadelUserMsg_ChatMsg
+            {
+                PlayerSlot = controller.Slot,
+                Text = text,
+                AllChat = true
+            };
+            NetMessages.Send(message, RecipientFilter.All);
         }
 
         private void RecordBotDamage(CCitadelPlayerPawn bot, BotState state, float damage)
@@ -1751,6 +1808,9 @@ namespace deadlockShit
             state.HasSmoothedAimAngles = false;
             state.LastAimUpdateTime = -999f;
             state.AimTargetHandle = 0;
+            state.AimPartTargetHandle = 0;
+            state.NextAimPartRollTime = -1f;
+            state.AimAtHead = false;
             state.isAimingAtTarget = false;
             state.hasLineOfSight = false;
             state.aimTarget = target;
@@ -1842,6 +1902,13 @@ namespace deadlockShit
                 var buttons = baseCmd.ButtonsPb ??= new CInButtonStatePB();
                 buttons.Buttonstate1 |= (ulong)InputButton.Attack;
             }
+
+            if (GlobalVars.CurTime < state.ParryPressUntil)
+            {
+                var baseCmd = cmd.Base ??= new CBaseUserCmdPB();
+                var buttons = baseCmd.ButtonsPb ??= new CInButtonStatePB();
+                buttons.Buttonstate1 |= (ulong)InputButton.Attack2;
+            }
         }
 
         public override void OnClientDisconnect(ClientDisconnectedEvent args)
@@ -1893,14 +1960,36 @@ namespace deadlockShit
 
             foreach (var state in _botStates.Values)
             {
-                if (state.botHandle == victim.EntityHandle
+                if (victim is CCitadelPlayerPawn defendedBot
+                    && state.botHandle == victim.EntityHandle
                     && state.TowerRetreatUntil <= GlobalVars.CurTime
                     && attacker.TeamNum != victim.TeamNum
                     && (attacker.TeamNum == 2 || attacker.TeamNum == 3))
                 {
-                    int priority = _director.GetHostilePriority(attacker.EntityHandle)
-                        ?? (attacker is CCitadelPlayerPawn ? 0 : int.MaxValue - 1);
-                    SetThreatTarget(state, attacker, priority, GlobalVars.CurTime, 5.0f);
+                    if (attacker is CCitadelPlayerPawn hero
+                        && IsDefendingTower(state)
+                        && !ShouldDefenderEngageHero(defendedBot, state, hero))
+                    {
+                        if (state.threatTarget is CCitadelPlayerPawn currentHero
+                            && !ShouldDefenderEngageHero(defendedBot, state, currentHero))
+                        {
+                            state.threatTarget = null;
+                            state.ThreatPriority = int.MaxValue;
+                            state.ThreatExpireTime = -999f;
+                            if (state.pendingThreatTarget is CCitadelPlayerPawn pendingHero
+                                && !ShouldDefenderEngageHero(defendedBot, state, pendingHero))
+                            {
+                                state.pendingThreatTarget = null;
+                                state.PendingThreatPriority = int.MaxValue;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        int priority = _director.GetHostilePriority(attacker.EntityHandle)
+                            ?? (attacker is CCitadelPlayerPawn ? 0 : int.MaxValue - 1);
+                        SetThreatTarget(state, attacker, priority, GlobalVars.CurTime, 5.0f);
+                    }
                 }
 
                 bool isGuarding = (state.mainState == BotMainState.Following || state.mainState == BotMainState.Farming
@@ -1917,6 +2006,14 @@ namespace deadlockShit
                     {
                         if (attacker.EntityHandle == state.botHandle || attacker.EntityHandle == victim.EntityHandle)
                             continue;
+
+                        if (attacker is CCitadelPlayerPawn hero && IsDefendingTower(state))
+                        {
+                            var defendingBot = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.botHandle);
+                            if (defendingBot != null && defendingBot.IsValid
+                                && !ShouldDefenderEngageHero(defendingBot, state, hero))
+                                continue;
+                        }
 
                         int priority = _director.GetHostilePriority(attacker.EntityHandle)
                             ?? (attacker is CCitadelPlayerPawn ? 0 : int.MaxValue - 1);
@@ -1995,10 +2092,16 @@ namespace deadlockShit
 
         // --------------------------------| CUSTOM FUNCTIONS |-------------------------------- //
 
-        private CBaseEntity? FindBestHostileTarget(CCitadelPlayerPawn bot, int? lane = null)
+        private CBaseEntity? FindBestHostileTarget(
+            CCitadelPlayerPawn bot,
+            int? lane = null,
+            bool prioritizeTroopersOverHeroes = false)
         {
             float scanRadiusSquared = HostileScanRadius * HostileScanRadius;
             float veryCloseSquared = VeryCloseTargetDistance * VeryCloseTargetDistance;
+            int maxHealth = bot.GetMaxHealth();
+            bool lowHealth = maxHealth > 0
+                && bot.Health * 100f / maxHealth <= DefenderLowHealthPercent;
             int bestPriority = int.MaxValue;
             CBaseEntity? nearestVeryClose = null;
             float nearestVeryCloseSquared = veryCloseSquared;
@@ -2014,11 +2117,17 @@ namespace deadlockShit
                 if (lane.HasValue && hostile.Lane >= 0 && hostile.Lane != lane.Value) continue;
 
                 float distanceSquared = Vector3.DistanceSquared(bot.Position, entity.Position);
-                if (distanceSquared > scanRadiusSquared || hostile.Priority > bestPriority) continue;
+                if (distanceSquared > scanRadiusSquared) continue;
 
-                if (hostile.Priority < bestPriority)
+                int priority = hostile.Priority;
+                if (prioritizeTroopersOverHeroes && entity is CCitadelPlayerPawn
+                    && !lowHealth && distanceSquared > veryCloseSquared)
+                    continue;
+                if (priority > bestPriority) continue;
+
+                if (priority < bestPriority)
                 {
-                    bestPriority = hostile.Priority;
+                    bestPriority = priority;
                     nearestVeryClose = null;
                     nearestVeryCloseSquared = veryCloseSquared;
                     lowestHealth = null;
@@ -2042,6 +2151,25 @@ namespace deadlockShit
             }
 
             return nearestVeryClose ?? lowestHealth;
+        }
+
+        private static bool IsDefendingTower(BotState state)
+            => state.orderState == BotOrderState.Bodyguard
+                && state.directorPushTrooper == null
+                && state.TowerRetreatUntil <= GlobalVars.CurTime;
+
+        private bool ShouldDefenderEngageHero(
+            CCitadelPlayerPawn bot,
+            BotState state,
+            CCitadelPlayerPawn hero)
+        {
+            if (!IsDefendingTower(state)) return true;
+            if (Vector3.DistanceSquared(bot.Position, hero.Position)
+                <= VeryCloseTargetDistance * VeryCloseTargetDistance)
+                return true;
+
+            int maxHealth = bot.GetMaxHealth();
+            return maxHealth > 0 && bot.Health * 100f / maxHealth <= DefenderLowHealthPercent;
         }
 
         private bool IsIgnoredHeroTarget(CBaseEntity? entity)
@@ -2229,14 +2357,7 @@ namespace deadlockShit
 
         private void SetNewEnemyStrafeSpot(BotState state, CBaseEntity target, bool keepObjectiveRange)
         {
-            float configuredRadius = target.DesignerName switch
-            {
-                "npc_trooper_boss" => Tier1StrafeRadius,
-                "npc_boss_tier2" => Tier2StrafeRadius,
-                "npc_barrack_boss" => Tier3StrafeRadius,
-                _ => EnemyStrafeRadius
-            };
-            float radius = MathF.Max(0f, configuredRadius);
+            float radius = GetObjectiveStrafeRadius(target);
             state.enemyStrafeAnchorOffset = GetRandomHorizontalDirection()
                 * (radius * GetRandomEnemyStrafeRadiusFactor());
             state.enemyStrafeOrbitAngle = Random.Shared.NextSingle() * MathF.PI * 2f;
@@ -2265,6 +2386,68 @@ namespace deadlockShit
                     or "npc_boss_tier2"
                     or "npc_barrack_boss"
                     or "npc_trooper_boss");
+
+        private float GetObjectiveStrafeRadius(CBaseEntity objective)
+        {
+            float radius = objective.DesignerName switch
+            {
+                "npc_trooper_boss" => Tier1StrafeRadius,
+                "npc_boss_tier2" => Tier2StrafeRadius,
+                "npc_barrack_boss" => Tier3StrafeRadius,
+                _ => EnemyStrafeRadius
+            };
+            return MathF.Max(0f, radius);
+        }
+
+        private Vector3 ApplyEnemyTowerForwardLimit(
+            CCitadelPlayerPawn bot,
+            BotState state,
+            Vector3 targetPos)
+        {
+            int lane = state.assignedLane;
+            if (lane < 0)
+                lane = _director.FindNearestGuardian(bot.TeamNum, bot.Position)?.Lane ?? -1;
+
+            int enemyTeam = bot.TeamNum == 2 ? 3 : 2;
+            CBaseEntity? objective = IsEnemyTowerObjective(bot, state.aimTarget)
+                ? state.aimTarget
+                : lane >= 0
+                    ? _director.FindGuardianInLane(enemyTeam, lane, targetPos)?.Entity
+                    : _director.FindNearestGuardian(enemyTeam, targetPos)?.Entity;
+            if (objective == null || !objective.IsValid || lane < 0) return targetPos;
+
+            int attackingTroopers = _director.CountLaneTroopersAttackingGuardian(
+                objective, lane, bot.TeamNum);
+
+            float radius = GetObjectiveStrafeRadius(objective);
+            if (attackingTroopers >= 2)
+                radius *= 0.5f;
+            if (radius <= 0f) return targetPos;
+
+            float dx = targetPos.X - objective.Position.X;
+            float dy = targetPos.Y - objective.Position.Y;
+            float distance = MathF.Sqrt(dx * dx + dy * dy);
+            if (distance >= radius) return targetPos;
+
+            if (distance <= 0.001f)
+            {
+                dx = bot.Position.X - objective.Position.X;
+                dy = bot.Position.Y - objective.Position.Y;
+                distance = MathF.Sqrt(dx * dx + dy * dy);
+                if (distance <= 0.001f)
+                {
+                    var direction = GetRandomHorizontalDirection();
+                    dx = direction.X;
+                    dy = direction.Y;
+                    distance = 1f;
+                }
+            }
+
+            return new Vector3(
+                objective.Position.X + dx / distance * radius,
+                objective.Position.Y + dy / distance * radius,
+                targetPos.Z);
+        }
 
         private void StartDirectorScanning()
         {
@@ -2591,6 +2774,45 @@ namespace deadlockShit
         private static BotSecState MeleeStateFor(CBaseEntity? crate)
             => RequiresHeavyMelee(crate) ? BotSecState.HeavyMeleeing : BotSecState.LightMeleeing;
 
+        private bool TryChooseCombatMelee(BotState state, float distance, float now, out BotSecState meleeState)
+        {
+            meleeState = BotSecState.None;
+            if (now < state.NextMeleeDecisionTime)
+                return false;
+
+            state.NextMeleeDecisionTime = now + 0.5f;
+            if (Random.Shared.NextSingle() * 100f >= Math.Clamp(MeleeChancePercent, 0f, 100f))
+                return false;
+
+            bool heavy = Random.Shared.NextSingle() * 100f < Math.Clamp(HeavyMeleeChancePercent, 0f, 100f);
+            if (heavy)
+                meleeState = BotSecState.HeavyMeleeing;
+            else if (distance <= 80f)
+                meleeState = BotSecState.LightMeleeing;
+            else
+                return false;
+
+            state.NextMeleeDecisionTime = now + 3f;
+            return true;
+        }
+
+        private static bool ShouldAttemptParry(CCitadelPlayerPawn pawn, CBaseEntity enemy)
+        {
+            if (enemy is not CCitadelPlayerPawn enemyPawn || !enemyPawn.IsValid)
+                return false;
+
+            Vector3 towardBot = pawn.Position - enemyPawn.Position;
+            towardBot.Z = 0f;
+            float distanceSquared = towardBot.LengthSquared();
+            if (distanceSquared < 1f || distanceSquared > 200f * 200f)
+                return false;
+
+            float yaw = enemyPawn.EyeAngles.Y * (MathF.PI / 180f);
+            Vector3 facing = new(MathF.Cos(yaw), MathF.Sin(yaw), 0f);
+            towardBot /= MathF.Sqrt(distanceSquared);
+            return Vector3.Dot(facing, towardBot) >= 0.65f;
+        }
+
         private static bool IsMeleeing(BotSecState state)
             => state.HasFlag(BotSecState.LightMeleeing) || state.HasFlag(BotSecState.HeavyMeleeing);
 
@@ -2677,7 +2899,7 @@ namespace deadlockShit
             return best ?? crates.FirstOrDefault();
         }
 
-        private static Vector3? GetLookAtPosition(BotState state)
+        private Vector3? GetLookAtPosition(BotState state)
         {
             // Use aimTarget directly (which switches between threatTarget, anchorTarget, or crates)
             var target = state.aimTarget;
@@ -2688,13 +2910,30 @@ namespace deadlockShit
             if (target == null || !target.IsValid)
                 return null;
 
-            if (target is CCitadelPlayerPawn pawn)
-                return pawn.EyePosition;
+            float now = GlobalVars.CurTime;
+            if (state.AimPartTargetHandle != target.EntityHandle || now >= state.NextAimPartRollTime)
+            {
+                state.AimPartTargetHandle = target.EntityHandle;
+                state.AimAtHead = Random.Shared.NextSingle() * 100f < Math.Clamp(HeadAimPercent, 0f, 100f);
+                state.NextAimPartRollTime = now + 1f;
+            }
 
             if (target.Collision != null)
-                return (target.Collision.WorldMins + target.Collision.WorldMaxs) * 0.5f;
+            {
+                var mins = target.Collision.WorldMins;
+                var maxs = target.Collision.WorldMaxs;
+                if (!state.AimAtHead)
+                    return (mins + maxs) * 0.5f;
 
-            return target.Position + new Vector3(0, 0, 40f);
+                if (target is CCitadelPlayerPawn pawn)
+                    return pawn.EyePosition;
+
+                float height = maxs.Z - mins.Z;
+                return new Vector3((mins.X + maxs.X) * 0.5f, (mins.Y + maxs.Y) * 0.5f,
+                    maxs.Z - MathF.Max(1f, height * 0.1f));
+            }
+
+            return target.Position + new Vector3(0, 0, state.AimAtHead ? 70f : 40f);
         }
 
         private static string GetEntityDisplayName(CBaseEntity? ent)
