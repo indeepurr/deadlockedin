@@ -52,6 +52,9 @@ namespace deadlockShit
         [ConVar("dw_deadbots_heavy_melee_chance_pct", Description = "Chance percentage to choose heavy melee when a bot decides to melee")]
         public float HeavyMeleeChancePercent { get; set; } = 25f;
 
+        [ConVar("dw_deadbots_ability_chance_pct", Description = "Chance percentage to use an available ability when a valid enemy hero target is visible")]
+        public float AbilityChancePercent { get; set; } = 60f;
+
         [ConVar("dw_deadbots_parry_chance_pct", Description = "Chance percentage to parry a close, facing hostile hero's apparent heavy melee windup")]
         public float ParryChancePercent { get; set; } = 70f;
 
@@ -194,6 +197,8 @@ namespace deadlockShit
             public float TowerRetreatUntil = -999f;
             public CBaseEntity? TowerRetreatTarget;
             public bool PreserveCombatDuringRetreat;
+            public BotMainState MainStateBeforeRetreat = BotMainState.Idle;
+            public bool HasMainStateBeforeRetreat;
             public Queue<(float Time, float Damage)> RecentDamage = new();
             public Vector3 SmoothedAimAngles;
             public bool HasSmoothedAimAngles;
@@ -204,6 +209,22 @@ namespace deadlockShit
             public bool AimAtHead;
             public bool isAimingAtTarget;
             public bool hasLineOfSight;
+            public float LastLineOfSightTraceTime = -999f;
+            public uint LineOfSightTargetHandle;
+            public float LastAbilityContextUpdateTime = -999f;
+            public float NextAbilityDecisionTime = -999f;
+            public float AbilityPressUntil = -999f;
+            public InputButton PendingAbilityButton;
+            public string? PendingAbilityName;
+            public int PendingAbilityChargesBefore;
+            public float PendingAbilityVerifyAt = -999f;
+            public List<CCitadelPlayerPawn> NearbyTeammates = new();
+            public List<CNPC_Trooper> NearbyFriendlyTroopers = new();
+            public List<CCitadelPlayerPawn> NearbyEnemies = new();
+            public List<CNPC_Trooper> NearbyEnemyTroopers = new();
+            public bool AbilityTargetHasLineOfSight;
+            public int AbilityTargetHealth;
+            public float AbilityTargetStamina;
 
             // --- relevant scans ---
             // leaving this for reference as pickups should also be recovered by the bot:
@@ -218,6 +239,22 @@ namespace deadlockShit
             public List<CBeam> lookLine = new();
             public CPointWorldText? stateText;
         }
+
+        private sealed class ZiplineLaneData
+        {
+            public List<(CBaseEntity Entity, short Lane, float CumulativeDistance)> Nodes { get; } = new();
+            public float FirstDistance { get; init; }
+            public float TotalDistance { get; init; }
+            public bool ReverseForTeam2 { get; init; }
+        }
+
+        private sealed record AbilityUsagePolicy(
+            int MinimumTeammates = 0,
+            int MinimumFriendlyTroopers = 0,
+            int MinimumEnemies = 1,
+            int MinimumEnemyTroopers = 0,
+            int? TargetHealthAtMost = null,
+            bool AimAtHead = false);
 
         /// <summary>
         /// Owns shared world knowledge and the single periodic nearby-breakable scan.
@@ -262,6 +299,8 @@ namespace deadlockShit
                 [2] = new int[3],
                 [3] = new int[3]
             };
+            private readonly Dictionary<(uint Guardian, int Lane, int AttackingTeam), (float Time, int Count)>
+                _guardianTrooperCountCache = new();
 
             public int BreakableCount => _breakables.Count;
             public bool ShowOutlines { get; private set; }
@@ -334,6 +373,7 @@ namespace deadlockShit
                 _breakables.Clear();
                 _hostiles.Clear();
                 _hostileHandles.Clear();
+                _guardianTrooperCountCache.Clear();
                 foreach (var laneProgress in _laneProgressByTeam.Values)
                     Array.Clear(laneProgress);
             }
@@ -389,11 +429,19 @@ namespace deadlockShit
                 int lane,
                 int attackingTeam)
             {
-                return Entities.ByClass<CNPC_Trooper>().Count(trooper =>
+                var key = (guardian.EntityHandle, lane, attackingTeam);
+                float now = GlobalVars.CurTime;
+                if (_guardianTrooperCountCache.TryGetValue(key, out var cached)
+                    && now - cached.Time < 0.2f)
+                    return cached.Count;
+
+                int count = Entities.ByClass<CNPC_Trooper>().Count(trooper =>
                     !trooper.IsDormant && trooper.IsValid && trooper.Health > 0
                     && trooper.TeamNum == attackingTeam && trooper.Lane == lane
                     && trooper.UsingBossWeapon
                     && Vector3.DistanceSquared(trooper.Position, guardian.Position) <= 1200f * 1200f);
+                _guardianTrooperCountCache[key] = (now, count);
+                return count;
             }
 
             private static bool IsLiveTeamEntity(CBaseEntity entity)
@@ -583,6 +631,7 @@ namespace deadlockShit
         private const float HeavyMeleePressTime = 0.6f;
         private const float HeavyMeleeInterval = 1.5f;
         private const float HeavyMeleeHoldDetectionTime = 0.15f;
+        private const float LineOfSightCacheDuration = 0.1f;
 
         private const float LookLineLength = 500f;
         private const float LookLineInterval = 0.1f;
@@ -590,6 +639,10 @@ namespace deadlockShit
         private const bool LookLineShowTarget = true;
 
         private readonly Dictionary<uint, BotState> _botStates = new();
+        private readonly Dictionary<Heroes, Dictionary<string, AbilityUsagePolicy>> _abilityUsageByHero =
+            Enum.GetValues<Heroes>().ToDictionary(hero => hero, _ => new Dictionary<string, AbilityUsagePolicy>(StringComparer.OrdinalIgnoreCase));
+        private List<(CBaseEntity Entity, short Lane, float CumulativeDistance)>? _cachedZiplineNodes;
+        private readonly Dictionary<short, ZiplineLaneData> _ziplineLanes = new();
         private readonly BotDirector _director = new();
         private IHandle? _directorScanTimer;
         private IHandle? _laneProgressTimer;
@@ -650,6 +703,8 @@ namespace deadlockShit
             _laneProgressDebugEnabled = false;
             StopLaneProgressReporting();
             _director.Reset();
+            _cachedZiplineNodes = null;
+            _ziplineLanes.Clear();
 
             Timer.Once(5.Seconds(), () => {
                 _director.RefreshBreakables();
@@ -688,6 +743,8 @@ namespace deadlockShit
             CBeam.RemoveAll(_blockerOutline ?? []);
 
             _director.Reset();
+            _cachedZiplineNodes = null;
+            _ziplineLanes.Clear();
         }
 
         public override void OnEntityDeleted(EntityDeletedEvent args)
@@ -1244,6 +1301,8 @@ namespace deadlockShit
                     botstate.secondaryState |= BotSecState.Parrying;
                 else
                     botstate.secondaryState &= ~BotSecState.Parrying;
+                UpdateAbilityWorldContext(pawn, botstate, now);
+                UpdateAbilityUsage(pawn, botstate, now);
                 ApplyTowerDamageRetreat(pawn, botstate, now);
                 UpdateEnemyStrafeGoal(pawn, botstate);
                 UpdateDirectorPushStrafeGoal(pawn, botstate, now);
@@ -1289,9 +1348,21 @@ namespace deadlockShit
 
             Vector3? lookAt = GetLookAtPosition(state);
             var aimTarget = state.aimTarget;
-            state.hasLineOfSight = state.secondaryState.HasFlag(BotSecState.Shooting)
-                && aimTarget != null && aimTarget.IsValid
-                && lookAt.HasValue && HasLineOfSight(bot, aimTarget, lookAt.Value);
+            bool canTraceLineOfSight = state.secondaryState.HasFlag(BotSecState.Shooting)
+                && aimTarget != null && aimTarget.IsValid && lookAt.HasValue;
+            if (!canTraceLineOfSight)
+            {
+                state.hasLineOfSight = false;
+                state.LineOfSightTargetHandle = 0;
+                state.LastLineOfSightTraceTime = -999f;
+            }
+            else if (state.LineOfSightTargetHandle != aimTarget!.EntityHandle
+                || GlobalVars.CurTime - state.LastLineOfSightTraceTime >= LineOfSightCacheDuration)
+            {
+                state.hasLineOfSight = HasLineOfSight(bot, aimTarget!, lookAt!.Value);
+                state.LineOfSightTargetHandle = aimTarget.EntityHandle;
+                state.LastLineOfSightTraceTime = GlobalVars.CurTime;
+            }
             if (!lookAt.HasValue) state.isAimingAtTarget = false;
 
             var targetPos = state.TowerRetreatUntil > GlobalVars.CurTime
@@ -1585,7 +1656,17 @@ namespace deadlockShit
 
         private void AssignBotToLaneDefense(BotState state, CBaseEntity guardian)
         {
-            bool changed = state.mainState != BotMainState.Defending
+            var bot = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.botHandle);
+            var botPosition = bot != null && bot.IsValid ? bot.Position : guardian.Position;
+            bool noFriendlyWaveNearby = !Entities.ByClass<CNPC_Trooper>().Any(trooper =>
+                trooper.IsValid && !trooper.IsDormant && trooper.Health > 0
+                && trooper.TeamNum == (guardian.TeamNum)
+                && trooper.Lane == state.assignedLane
+                && Vector3.DistanceSquared(trooper.Position, botPosition) <= 1200f * 1200f);
+            bool retreatingToLaneTower = noFriendlyWaveNearby
+                && Vector3.DistanceSquared(botPosition, guardian.Position) > DefendAnchorRadius * DefendAnchorRadius;
+            var desiredMainState = retreatingToLaneTower ? BotMainState.Retreating : BotMainState.Defending;
+            bool changed = state.mainState != desiredMainState
                 || state.orderState != BotOrderState.Bodyguard
                 || state.anchorTarget == null || !state.anchorTarget.IsValid
                 || state.anchorTarget.EntityHandle != guardian.EntityHandle;
@@ -1594,8 +1675,14 @@ namespace deadlockShit
                 int lane = state.assignedLane;
                 AssignBotAnchor(state, guardian, BotOrderState.Bodyguard);
                 state.assignedLane = lane;
-                state.mainState = BotMainState.Defending;
+                state.mainState = desiredMainState;
             }
+
+            if (state.mainState == desiredMainState)
+                state.secondaryState = desiredMainState == BotMainState.Retreating
+                    || Vector3.DistanceSquared(botPosition, guardian.Position) > FollowStopDistance * FollowStopDistance
+                    ? BotSecState.Moving
+                    : BotSecState.Idle;
 
             state.protectedTarget = guardian;
             ClearDirectorPushTarget(state);
@@ -1609,8 +1696,16 @@ namespace deadlockShit
         {
             if (state.TowerRetreatUntil > GlobalVars.CurTime)
             {
-                state.protectedTarget = guardian;
-                return;
+                if (candidates.Length == 0)
+                {
+                    state.protectedTarget = guardian;
+                    return;
+                }
+
+                state.TowerRetreatUntil = -999f;
+                state.TowerRetreatTarget = null;
+                state.PreserveCombatDuringRetreat = false;
+                state.HasMainStateBeforeRetreat = false;
             }
             state.directorIsPushingLane = true;
 
@@ -1677,7 +1772,15 @@ namespace deadlockShit
             string? chatMessage = null,
             bool preserveCombat = false)
         {
-            var friendlyTower = _director.FindNearestGuardian(bot.TeamNum, bot.Position);
+            bool keepLaneDefenseDestination = preserveCombat && state.hasDirectorAssignment
+                && state.assignedLane >= 0
+                && state.orderState == BotOrderState.Bodyguard
+                && state.directorPushTrooper == null
+                && state.anchorTarget != null && state.anchorTarget.IsValid
+                && state.anchorTarget.TeamNum == bot.TeamNum;
+            var friendlyTower = keepLaneDefenseDestination
+                ? _director.FindPriorityGuardian(bot.TeamNum, state.assignedLane)
+                : _director.FindNearestGuardian(bot.TeamNum, bot.Position);
             if (friendlyTower == null) return;
 
             bool alreadyRetreating = state.TowerRetreatUntil > GlobalVars.CurTime;
@@ -1686,6 +1789,9 @@ namespace deadlockShit
             state.TowerRetreatUntil = GlobalVars.CurTime + duration;
             state.TowerRetreatTarget = friendlyTower.Entity;
             state.PreserveCombatDuringRetreat = preserveCombat;
+            state.MainStateBeforeRetreat = state.mainState;
+            state.HasMainStateBeforeRetreat = true;
+            state.mainState = BotMainState.Retreating;
 
             if (preserveCombat)
             {
@@ -1693,7 +1799,7 @@ namespace deadlockShit
             }
             else
             {
-            state.mainState = BotMainState.Defending;
+            state.mainState = BotMainState.Retreating;
             state.orderState = BotOrderState.Bodyguard;
             state.anchorTarget = friendlyTower.Entity;
             state.protectedTarget = friendlyTower.Entity;
@@ -1773,6 +1879,11 @@ namespace deadlockShit
                 state.TowerRetreatUntil = -999f;
                 state.TowerRetreatTarget = null;
                 state.PreserveCombatDuringRetreat = false;
+                if (state.HasMainStateBeforeRetreat)
+                {
+                    state.mainState = state.MainStateBeforeRetreat;
+                    state.HasMainStateBeforeRetreat = false;
+                }
                 return;
             }
 
@@ -1793,7 +1904,7 @@ namespace deadlockShit
                 return;
             }
 
-            state.mainState = BotMainState.Defending;
+            state.mainState = BotMainState.Retreating;
             state.orderState = BotOrderState.Bodyguard;
             state.anchorTarget = state.TowerRetreatTarget;
             state.protectedTarget = state.TowerRetreatTarget;
@@ -1938,6 +2049,14 @@ namespace deadlockShit
             else
             {
                 state.secondaryState &= ~BotSecState.Parrying;
+            }
+
+            if (GlobalVars.CurTime < state.AbilityPressUntil
+                && state.PendingAbilityButton != InputButton.None)
+            {
+                var baseCmd = cmd.Base ??= new CBaseUserCmdPB();
+                var buttons = baseCmd.ButtonsPb ??= new CInButtonStatePB();
+                buttons.Buttonstate1 |= (ulong)state.PendingAbilityButton;
             }
 
         }
@@ -2318,7 +2437,8 @@ namespace deadlockShit
         }
 
         private static bool IsDefendingTower(BotState state)
-            => state.orderState == BotOrderState.Bodyguard
+            => state.mainState == BotMainState.Defending
+                && state.orderState == BotOrderState.Bodyguard
                 && state.directorPushTrooper == null
                 && state.TowerRetreatUntil <= GlobalVars.CurTime;
 
@@ -2685,6 +2805,8 @@ namespace deadlockShit
 
         private List<(CBaseEntity Entity, short Lane, float CumulativeDistance)> GetZiplineNodes()
         {
+            if (_cachedZiplineNodes != null) return _cachedZiplineNodes;
+
             var nodes = new List<(CBaseEntity Entity, short Lane, float CumulativeDistance)>();
             foreach (var node in Entities.ByDesignerName("zip_line_node"))
             {
@@ -2693,6 +2815,36 @@ namespace deadlockShit
                 short lane = ZiplineNodeLane.Get(node.Handle);
                 float cumulativeDistance = ZiplineNodeCumulativeDistance.Get(node.Handle);
                 nodes.Add((node, lane, cumulativeDistance));
+            }
+
+            _cachedZiplineNodes = nodes;
+            foreach (var laneGroup in nodes.GroupBy(node => node.Lane))
+            {
+                var laneNodes = laneGroup.OrderBy(node => node.CumulativeDistance).ToList();
+                if (laneNodes.Count < 2) continue;
+
+                var first = laneNodes[0];
+                var last = laneNodes[^1];
+                float totalDistance = last.CumulativeDistance - first.CumulativeDistance;
+                var friendlyAtFirst = FindNearestGuardianPosition(2, first.Entity.Position);
+                var enemyAtFirst = FindNearestGuardianPosition(3, first.Entity.Position);
+                var friendlyAtLast = FindNearestGuardianPosition(2, last.Entity.Position);
+                var enemyAtLast = FindNearestGuardianPosition(3, last.Entity.Position);
+                bool reverseForTeam2 = friendlyAtFirst.HasValue && enemyAtFirst.HasValue
+                    && friendlyAtLast.HasValue && enemyAtLast.HasValue
+                    && HorizontalDistanceSquared(first.Entity.Position, enemyAtFirst.Value)
+                        + HorizontalDistanceSquared(last.Entity.Position, friendlyAtLast.Value)
+                    < HorizontalDistanceSquared(first.Entity.Position, friendlyAtFirst.Value)
+                        + HorizontalDistanceSquared(last.Entity.Position, enemyAtLast.Value);
+
+                var laneData = new ZiplineLaneData
+                {
+                    FirstDistance = first.CumulativeDistance,
+                    TotalDistance = totalDistance,
+                    ReverseForTeam2 = reverseForTeam2
+                };
+                laneData.Nodes.AddRange(laneNodes);
+                _ziplineLanes[laneGroup.Key] = laneData;
             }
 
             return nodes;
@@ -2704,11 +2856,16 @@ namespace deadlockShit
             Vector3 position,
             List<(CBaseEntity Entity, short Lane, float CumulativeDistance)> nodes)
         {
-            var nearestNode = nodes
-                .Where(node => node.Lane == lane)
-                .OrderBy(node => HorizontalDistanceSquared(position, node.Entity.Position))
-                .FirstOrDefault();
-            if (nearestNode.Entity == null) return -1;
+            if (!_ziplineLanes.TryGetValue((short)lane, out var laneData)) return -1;
+            var nearestNode = laneData.Nodes[0];
+            float nearestDistanceSquared = HorizontalDistanceSquared(position, nearestNode.Entity.Position);
+            foreach (var node in laneData.Nodes.Skip(1))
+            {
+                float distanceSquared = HorizontalDistanceSquared(position, node.Entity.Position);
+                if (distanceSquared >= nearestDistanceSquared) continue;
+                nearestNode = node;
+                nearestDistanceSquared = distanceSquared;
+            }
 
             return GetZiplineNodeProgressPercent(nearestNode, teamNum, nodes);
         }
@@ -2811,14 +2968,19 @@ namespace deadlockShit
             int teamNum,
             List<(CBaseEntity Entity, short Lane, float CumulativeDistance)> nodes)
         {
-            var nearestNode = nodes
-                .Select(node => (Node: node, DistanceSquared: HorizontalDistanceSquared(position, node.Entity.Position)))
-                .Where(candidate => candidate.DistanceSquared <= ZiplineNodeNearbyDistance * ZiplineNodeNearbyDistance)
-                .OrderBy(candidate => candidate.DistanceSquared)
-                .FirstOrDefault();
-            if (nearestNode.Node.Entity == null || nearestNode.Node.Lane < 0) return 0;
+            var nearestNode = (Entity: (CBaseEntity)null!, Lane: (short)-1, CumulativeDistance: 0f);
+            float nearestDistanceSquared = ZiplineNodeNearbyDistance * ZiplineNodeNearbyDistance;
+            foreach (var laneData in _ziplineLanes.Values)
+            foreach (var node in laneData.Nodes)
+            {
+                float distanceSquared = HorizontalDistanceSquared(position, node.Entity.Position);
+                if (distanceSquared > nearestDistanceSquared) continue;
+                nearestNode = node;
+                nearestDistanceSquared = distanceSquared;
+            }
+            if (nearestNode.Entity == null || nearestNode.Lane < 0) return 0;
 
-            return GetZiplineNodeProgressPercent(nearestNode.Node, teamNum, nodes);
+            return GetZiplineNodeProgressPercent(nearestNode, teamNum, nodes);
         }
 
         private int GetZiplineNodeProgressPercent(
@@ -2826,33 +2988,13 @@ namespace deadlockShit
             int teamNum,
             List<(CBaseEntity Entity, short Lane, float CumulativeDistance)> nodes)
         {
-            var laneNodes = nodes
-                .Where(node => node.Lane == currentNode.Lane)
-                .OrderBy(node => node.CumulativeDistance)
-                .ToList();
-            if (laneNodes.Count < 2) return 0;
-
-            var firstNode = laneNodes[0];
-            var lastNode = laneNodes[^1];
-            float totalDistance = lastNode.CumulativeDistance - firstNode.CumulativeDistance;
-            if (totalDistance <= 0f) return 0;
-
-            var friendlyAtFirst = FindNearestGuardianPosition(teamNum, firstNode.Entity.Position);
-            var enemyAtFirst = FindNearestGuardianPosition(teamNum == 2 ? 3 : 2, firstNode.Entity.Position);
-            var friendlyAtLast = FindNearestGuardianPosition(teamNum, lastNode.Entity.Position);
-            var enemyAtLast = FindNearestGuardianPosition(teamNum == 2 ? 3 : 2, lastNode.Entity.Position);
-            if (!friendlyAtFirst.HasValue || !enemyAtFirst.HasValue
-                || !friendlyAtLast.HasValue || !enemyAtLast.HasValue)
+            if (!_ziplineLanes.TryGetValue(currentNode.Lane, out var laneData)
+                || laneData.TotalDistance <= 0f)
                 return 0;
 
-            float firstIsFriendlyScore = HorizontalDistanceSquared(firstNode.Entity.Position, friendlyAtFirst.Value)
-                + HorizontalDistanceSquared(lastNode.Entity.Position, enemyAtLast.Value);
-            float firstIsEnemyScore = HorizontalDistanceSquared(firstNode.Entity.Position, enemyAtFirst.Value)
-                + HorizontalDistanceSquared(lastNode.Entity.Position, friendlyAtLast.Value);
-
-            float laneProgress = (currentNode.CumulativeDistance - firstNode.CumulativeDistance) / totalDistance;
-            if (firstIsEnemyScore < firstIsFriendlyScore)
-                laneProgress = 1f - laneProgress;
+            float laneProgress = (currentNode.CumulativeDistance - laneData.FirstDistance) / laneData.TotalDistance;
+            bool reverse = teamNum == 2 ? laneData.ReverseForTeam2 : !laneData.ReverseForTeam2;
+            if (reverse) laneProgress = 1f - laneProgress;
 
             return (int)MathF.Round(Math.Clamp(laneProgress, 0f, 1f) * 100f);
         }
@@ -2979,6 +3121,121 @@ namespace deadlockShit
             state.NextMeleeDecisionTime = now + 3f;
             return true;
         }
+
+        private void UpdateAbilityWorldContext(CCitadelPlayerPawn bot, BotState state, float now)
+        {
+            if (now - state.LastAbilityContextUpdateTime >= 0.25f)
+            {
+                const float nearbyRadiusSquared = 1200f * 1200f;
+                state.NearbyTeammates = Entities.ByClass<CCitadelPlayerPawn>()
+                    .Where(entity => entity.IsValid && entity.Health > 0
+                        && entity.EntityHandle != bot.EntityHandle && entity.TeamNum == bot.TeamNum
+                        && Vector3.DistanceSquared(bot.Position, entity.Position) <= nearbyRadiusSquared)
+                    .ToList();
+                state.NearbyEnemies = Entities.ByClass<CCitadelPlayerPawn>()
+                    .Where(entity => entity.IsValid && entity.Health > 0
+                        && entity.TeamNum != bot.TeamNum && (entity.TeamNum == 2 || entity.TeamNum == 3)
+                        && Vector3.DistanceSquared(bot.Position, entity.Position) <= nearbyRadiusSquared)
+                    .ToList();
+                var nearbyTroopers = Entities.ByClass<CNPC_Trooper>()
+                    .Where(entity => entity.IsValid && !entity.IsDormant && entity.Health > 0
+                        && Vector3.DistanceSquared(bot.Position, entity.Position) <= nearbyRadiusSquared)
+                    .ToList();
+                state.NearbyFriendlyTroopers = nearbyTroopers
+                    .Where(entity => entity.TeamNum == bot.TeamNum).ToList();
+                state.NearbyEnemyTroopers = nearbyTroopers
+                    .Where(entity => entity.TeamNum != bot.TeamNum).ToList();
+                state.LastAbilityContextUpdateTime = now;
+            }
+
+            var target = state.threatTarget?.As<CCitadelPlayerPawn>();
+            state.AbilityTargetHasLineOfSight = target != null && target.IsValid
+                && target.Health > 0 && state.hasLineOfSight;
+            state.AbilityTargetHealth = target?.Health ?? 0;
+            state.AbilityTargetStamina = target?.GetStamina() ?? 0f;
+        }
+
+        private void UpdateAbilityUsage(CCitadelPlayerPawn bot, BotState state, float now)
+        {
+            if (state.mainState == BotMainState.Retreating)
+                return;
+
+            if (state.PendingAbilityName != null && now >= state.PendingAbilityVerifyAt)
+            {
+                var ability = bot.AbilityComponent.FindAbilityByName(state.PendingAbilityName);
+                bool spent = ability != null && (ability.IsOnCooldown
+                    || (state.PendingAbilityChargesBefore > 0
+                        && ability.RemainingCharges < state.PendingAbilityChargesBefore));
+                if (!spent)
+                    Log($"Bot {bot.Name} ability {state.PendingAbilityName} did not enter cooldown or spend a charge");
+
+                state.PendingAbilityName = null;
+                state.PendingAbilityButton = InputButton.None;
+                state.PendingAbilityVerifyAt = -999f;
+                state.NextAbilityDecisionTime = now + 0.5f;
+            }
+            if (now < state.NextAbilityDecisionTime || now < state.AbilityPressUntil
+                || !state.AbilityTargetHasLineOfSight)
+                return;
+
+            var target = state.threatTarget?.As<CCitadelPlayerPawn>();
+            if (target == null || !target.IsValid || target.Health <= 0) return;
+
+            var available = bot.AbilityComponent.Abilities
+                .Where(ability => ability.IsValid && !ability.IsItem && !ability.IsWeapon
+                    && ability.IsUnlocked
+                    && (ability.RemainingCharges > 0 || !ability.IsOnCooldown)
+                    && GetAbilityInputButton(ability.AbilitySlot) != InputButton.None)
+                .ToList();
+            if (available.Count == 0)
+            {
+                state.NextAbilityDecisionTime = now + 0.5f;
+                return;
+            }
+
+            if (Random.Shared.NextSingle() * 100f >= Math.Clamp(AbilityChancePercent, 0f, 100f))
+            {
+                state.NextAbilityDecisionTime = now + 0.5f;
+                return;
+            }
+
+            var selected = available[Random.Shared.Next(available.Count)];
+            AbilityUsagePolicy? policy = null;
+            if (_abilityUsageByHero.TryGetValue(bot.HeroID, out var heroPolicies))
+                heroPolicies.TryGetValue(selected.AbilityName, out policy);
+            policy ??= new AbilityUsagePolicy();
+            if (state.NearbyTeammates.Count < policy.MinimumTeammates
+                || state.NearbyFriendlyTroopers.Count < policy.MinimumFriendlyTroopers
+                || state.NearbyEnemies.Count < policy.MinimumEnemies
+                || state.NearbyEnemyTroopers.Count < policy.MinimumEnemyTroopers
+                || (policy.TargetHealthAtMost.HasValue && target.Health > policy.TargetHealthAtMost.Value))
+            {
+                state.NextAbilityDecisionTime = now + 0.5f;
+                return;
+            }
+
+            state.aimTarget = target;
+            state.AimAtHead = policy.AimAtHead;
+            state.NextAimPartRollTime = now + 0.2f;
+            state.PendingAbilityButton = GetAbilityInputButton(selected.AbilitySlot);
+            state.PendingAbilityName = selected.AbilityName;
+            state.PendingAbilityChargesBefore = selected.RemainingCharges;
+            state.AbilityPressUntil = now + 0.1f;
+            state.PendingAbilityVerifyAt = now + 0.35f;
+            state.NextAbilityDecisionTime = now + 1f;
+        }
+
+        private static InputButton GetAbilityInputButton(EAbilitySlot slot) => slot switch
+        {
+            EAbilitySlot.Signature1 => InputButton.Ability1,
+            EAbilitySlot.Signature2 => InputButton.Ability2,
+            EAbilitySlot.Signature3 => InputButton.Ability3,
+            //EAbilitySlot.Signature4 => InputButton.Ability4,
+            //EAbilitySlot.Innate1 => InputButton.Innate1,
+            //EAbilitySlot.Innate2 => InputButton.Innate2,
+            //EAbilitySlot.Innate3 => InputButton.Innate3,
+            _ => InputButton.None
+        };
 
         private static bool IsEnemyVisibleForParry(CCitadelPlayerPawn bot, CCitadelPlayerPawn enemy)
         {
