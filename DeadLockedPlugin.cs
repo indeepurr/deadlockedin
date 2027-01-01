@@ -26,13 +26,13 @@ namespace deadlockShit
         public float FriendlyStrafeMaxDuration { get; set; } = 5f;
 
         [ConVar("dw_deadbots_tier1_strafe_radius", Description = "Strafe radius around npc_trooper_boss objectives")]
-        public float Tier1StrafeRadius { get; set; } = 700f;
+        public float Tier1StrafeRadius { get; set; } = 1200f;
 
         [ConVar("dw_deadbots_tier2_strafe_radius", Description = "Strafe radius around npc_boss_tier2 objectives")]
-        public float Tier2StrafeRadius { get; set; } = 1200f;
+        public float Tier2StrafeRadius { get; set; } = 1500f;
 
         [ConVar("dw_deadbots_tier3_strafe_radius", Description = "Strafe radius around npc_barrack_boss objectives")]
-        public float Tier3StrafeRadius { get; set; } = 1300f;
+        public float Tier3StrafeRadius { get; set; } = 1700f;
 
         [ConVar("dw_deadbots_retreat_pct", Description = "Recent percentage of max health lost that triggers a retreat; 0 disables")]
         public float RetreatDamagePercent { get; set; } = 15f;
@@ -54,6 +54,12 @@ namespace deadlockShit
 
         [ConVar("dw_deadbots_ability_chance_pct", Description = "Chance percentage to use an available ability when a valid enemy hero target is visible")]
         public float AbilityChancePercent { get; set; } = 60f;
+
+        [ConVar("dw_deadbots_ability_prediction_distance", Description = "Distance in world units to lead moving ability targets along their current direction")]
+        public float AbilityPredictionDistance { get; set; } = 150f;
+
+        [ConVar("dw_deadbots_nurse_heal_threshold_pct", Description = "Nurse Harrow enables Healing Needles for teammates at or below this health percentage")]
+        public float NurseHealThresholdPercent { get; set; } = 70f;
 
         [ConVar("dw_deadbots_parry_chance_pct", Description = "Chance percentage to parry a close, facing hostile hero's apparent heavy melee windup")]
         public float ParryChancePercent { get; set; } = 70f;
@@ -214,6 +220,13 @@ namespace deadlockShit
             public float LastAbilityContextUpdateTime = -999f;
             public float NextAbilityDecisionTime = -999f;
             public float AbilityPressUntil = -999f;
+            public Vector3? AbilityAimOverride;
+            public bool NurseHealingMode;
+            public bool NurseHealingAssignment;
+            public uint NurseHealingTargetHandle;
+            public uint NurseHealingStrafeTargetHandle;
+            public Vector3? NurseHealingStrafeGoal;
+            public float NurseHealingStrafeGoalStartedAt = -1f;
             public InputButton PendingAbilityButton;
             public string? PendingAbilityName;
             public int PendingAbilityChargesBefore;
@@ -225,6 +238,8 @@ namespace deadlockShit
             public bool AbilityTargetHasLineOfSight;
             public int AbilityTargetHealth;
             public float AbilityTargetStamina;
+            public float NextAbilityUpgradeCheck = -999f;
+            public bool AbilitiesFullyUpgraded;
 
             // --- relevant scans ---
             // leaving this for reference as pickups should also be recovered by the bot:
@@ -248,13 +263,32 @@ namespace deadlockShit
             public bool ReverseForTeam2 { get; init; }
         }
 
+        private enum AbilityTargetKind
+        {
+            EnemyHero,
+            FriendlyHero,
+            FriendlyTrooper,
+            FriendlyTrooperThenHero
+        }
+
+        private enum AbilityAimPoint
+        {
+            Center,
+            Feet
+        }
+
         private sealed record AbilityUsagePolicy(
             int MinimumTeammates = 0,
             int MinimumFriendlyTroopers = 0,
             int MinimumEnemies = 1,
             int MinimumEnemyTroopers = 0,
             int? TargetHealthAtMost = null,
-            bool AimAtHead = false);
+            bool AimAtHead = false,
+            AbilityTargetKind TargetKind = AbilityTargetKind.EnemyHero,
+            bool RequiresLineOfSight = true,
+            AbilityAimPoint AimPoint = AbilityAimPoint.Center,
+            bool Predictive = false,
+            bool Toggle = false);
 
         /// <summary>
         /// Owns shared world knowledge and the single periodic nearby-breakable scan.
@@ -640,11 +674,56 @@ namespace deadlockShit
 
         private readonly Dictionary<uint, BotState> _botStates = new();
         private readonly Dictionary<Heroes, Dictionary<string, AbilityUsagePolicy>> _abilityUsageByHero =
-            Enum.GetValues<Heroes>().ToDictionary(hero => hero, _ => new Dictionary<string, AbilityUsagePolicy>(StringComparer.OrdinalIgnoreCase));
+            CreateAbilityUsagePolicies();
         private List<(CBaseEntity Entity, short Lane, float CumulativeDistance)>? _cachedZiplineNodes;
         private readonly Dictionary<short, ZiplineLaneData> _ziplineLanes = new();
         private readonly BotDirector _director = new();
         private IHandle? _directorScanTimer;
+
+        private static Dictionary<Heroes, Dictionary<string, AbilityUsagePolicy>> CreateAbilityUsagePolicies()
+        {
+            var policies = Enum.GetValues<Heroes>().ToDictionary(
+                hero => hero,
+                _ => new Dictionary<string, AbilityUsagePolicy>(StringComparer.OrdinalIgnoreCase));
+            // Familiar (Rem)
+            policies[Heroes.Familiar]["ability_familiar_ability01"] = new AbilityUsagePolicy(
+                MinimumEnemies: 1,
+                TargetKind: AbilityTargetKind.EnemyHero,
+                AimPoint: AbilityAimPoint.Feet,
+                Predictive: true);
+            policies[Heroes.Familiar]["ability_familiar_ability02"] = new AbilityUsagePolicy(
+                MinimumTeammates: 1,
+                MinimumEnemies: 0,
+                TargetKind: AbilityTargetKind.FriendlyHero,
+                AimPoint: AbilityAimPoint.Center);
+            policies[Heroes.Familiar]["ability_familiar_ability03"] = new AbilityUsagePolicy(
+                MinimumEnemies: 0,
+                TargetKind: AbilityTargetKind.FriendlyTrooperThenHero,
+                AimPoint: AbilityAimPoint.Center);
+            // Nurse (Harrow)
+            policies[Heroes.Nurse]["ability_nurse_leech_therapy"] = new AbilityUsagePolicy(
+                MinimumEnemies: 1,
+                TargetKind: AbilityTargetKind.EnemyHero,
+                AimPoint: AbilityAimPoint.Feet,
+                Predictive: true
+            );
+            policies[Heroes.Nurse]["ability_nurse_adrenaline_rush"] = new AbilityUsagePolicy(
+                MinimumTeammates: 1,
+                MinimumEnemies: 1,
+                TargetKind: AbilityTargetKind.FriendlyHero,
+                AimPoint: AbilityAimPoint.Center
+            );
+            policies[Heroes.Nurse]["ability_nurse_healing_needles"] = new AbilityUsagePolicy(
+                MinimumTeammates: 1,
+                MinimumEnemies: 0,
+                TargetKind: AbilityTargetKind.FriendlyHero,
+                AimPoint: AbilityAimPoint.Center,
+                RequiresLineOfSight: false,
+                Toggle: true
+            );
+
+            return policies;
+        }
         private IHandle? _laneProgressTimer;
         private IHandle? _laneProgressScanTimer;
         private bool _laneProgressDebugEnabled;
@@ -777,6 +856,8 @@ namespace deadlockShit
 
                 var botstate = _botStates[handle];
                 if (botstate == null) return;
+                EnsureBotAbilitiesUpgraded(pawn, botstate, GlobalVars.CurTime);
+                float now = GlobalVars.CurTime;
 
                 if (IsIgnoredHeroTarget(botstate.anchorTarget)
                     || IsIgnoredHeroTarget(botstate.protectedTarget)
@@ -806,7 +887,9 @@ namespace deadlockShit
                 botstate.cratesNearby?.RemoveAll(c => c == null || !c.IsValid || c.Health <= 0);
                 bool hasNearbyCrates = botstate.cratesNearby != null && botstate.cratesNearby.Count > 0;
 
-                float now = GlobalVars.CurTime;
+                UpdateAbilityWorldContext(pawn, botstate, now);
+                UpdateNurseHealingMode(pawn, botstate, now);
+                UpdateAbilityUsage(pawn, botstate, now);
                 float targetSwapDeltaTime = botstate.LastTargetSwapUpdateTime < 0f
                     ? 0f
                     : MathF.Max(0f, now - botstate.LastTargetSwapUpdateTime);
@@ -832,8 +915,8 @@ namespace deadlockShit
                     && botstate.threatTarget.Health > 0
                     && now < botstate.ThreatExpireTime;
                 float hostileScanIntervalSeconds = MathF.Max(0f, HostileScanIntervalMs) / 1000f;
-                if (currentTargetLost
-                    || now - botstate.LastHostileSelectionTime >= hostileScanIntervalSeconds)
+                if (!botstate.NurseHealingAssignment && (currentTargetLost
+                    || now - botstate.LastHostileSelectionTime >= hostileScanIntervalSeconds))
                 {
                     botstate.LastHostileSelectionTime = now;
                     var candidate = FindBestHostileTarget(
@@ -924,6 +1007,32 @@ namespace deadlockShit
                     botstate.TargetSwapCooldownRemaining = MathF.Max(
                         0f,
                         botstate.TargetSwapCooldownRemaining - targetSwapDeltaTime);
+                }
+
+                if (botstate.NurseHealingAssignment)
+                {
+                    var healingTarget = CBaseEntity.FromHandle<CCitadelPlayerPawn>(botstate.NurseHealingTargetHandle);
+                    botstate.threatTarget = null;
+                    botstate.pendingThreatTarget = null;
+                    botstate.ThreatPriority = int.MaxValue;
+                    botstate.PendingThreatPriority = int.MaxValue;
+                    botstate.ThreatExpireTime = -999f;
+                    if (botstate.mainState != BotMainState.Retreating)
+                    {
+                        botstate.mainState = BotMainState.Following;
+                        botstate.orderState = BotOrderState.Bodyguard;
+                    }
+                    bool usingOtherNurseAbility = botstate.NurseHealingMode
+                        && now < botstate.AbilityPressUntil
+                        && botstate.PendingAbilityName != null
+                        && !string.Equals(botstate.PendingAbilityName, "ability_nurse_healing_needles", StringComparison.OrdinalIgnoreCase);
+                    botstate.protectedTarget = healingTarget;
+                    botstate.anchorTarget = healingTarget;
+                    if (!usingOtherNurseAbility)
+                        botstate.aimTarget = healingTarget;
+                    botstate.secondaryState &= ~(BotSecState.LightMeleeing | BotSecState.HeavyMeleeing);
+                    botstate.enemyStrafeGoal = null;
+                    botstate.directorPushGoal = null;
                 }
 
                 if (botstate.mainState == BotMainState.Attacking)
@@ -1035,7 +1144,7 @@ namespace deadlockShit
                         botstate.OrderIssued = false;
                     }
 
-                    bool canFarm = !hasActiveThreat
+                    bool canFarm = !botstate.NurseHealingAssignment && !hasActiveThreat
                         && botstate.directorPushTrooper == null
                         && (botstate.orderState == BotOrderState.Free || botstate.orderState == BotOrderState.Bodyguard);
                     if (hasNearbyCrates && canFarm)
@@ -1301,11 +1410,10 @@ namespace deadlockShit
                     botstate.secondaryState |= BotSecState.Parrying;
                 else
                     botstate.secondaryState &= ~BotSecState.Parrying;
-                UpdateAbilityWorldContext(pawn, botstate, now);
-                UpdateAbilityUsage(pawn, botstate, now);
                 ApplyTowerDamageRetreat(pawn, botstate, now);
                 UpdateEnemyStrafeGoal(pawn, botstate);
                 UpdateDirectorPushStrafeGoal(pawn, botstate, now);
+                UpdateNurseHealingStrafeGoal(pawn, botstate, now);
 
                 // Update floating world text
                 if (_showBotStateText && botstate.stateText != null && botstate.stateText.IsValid)
@@ -1348,7 +1456,8 @@ namespace deadlockShit
 
             Vector3? lookAt = GetLookAtPosition(state);
             var aimTarget = state.aimTarget;
-            bool canTraceLineOfSight = state.secondaryState.HasFlag(BotSecState.Shooting)
+            bool canTraceLineOfSight = (state.secondaryState.HasFlag(BotSecState.Shooting)
+                || state.NurseHealingMode)
                 && aimTarget != null && aimTarget.IsValid && lookAt.HasValue;
             if (!canTraceLineOfSight)
             {
@@ -1368,6 +1477,8 @@ namespace deadlockShit
             var targetPos = state.TowerRetreatUntil > GlobalVars.CurTime
                 && state.TowerRetreatTarget != null && state.TowerRetreatTarget.IsValid
                     ? state.TowerRetreatTarget.Position
+                : state.NurseHealingAssignment && state.NurseHealingStrafeGoal.HasValue
+                    ? state.NurseHealingStrafeGoal.Value
                 : state.enemyStrafeGoal.HasValue
                     ? state.enemyStrafeGoal.Value
                     : state.directorPushGoal.HasValue
@@ -1614,6 +1725,41 @@ namespace deadlockShit
 
                 var guardian = _director.FindPriorityGuardian(bot.TeamNum, state.assignedLane);
                 if (guardian == null) continue;
+
+                if (bot.HeroID == Heroes.Nurse && state.TowerRetreatUntil <= GlobalVars.CurTime)
+                {
+                    UpdateAbilityWorldContext(bot, state, GlobalVars.CurTime);
+                    var patient = GetNurseHealingTarget(bot, state);
+                    if (patient == null && state.NurseHealingMode && state.NurseHealingTargetHandle != 0)
+                        patient = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.NurseHealingTargetHandle);
+                    if (patient != null && patient.IsValid && patient.Health > 0)
+                    {
+                        bool changed = state.mainState != BotMainState.Following
+                            || state.orderState != BotOrderState.Bodyguard
+                            || state.anchorTarget?.EntityHandle != patient.EntityHandle;
+                        state.NurseHealingAssignment = true;
+                        state.NurseHealingTargetHandle = patient.EntityHandle;
+                        state.hasDirectorAssignment = true;
+                        state.directorAssignmentIgnoredPlayers = IgnorePlayers;
+                        state.mainState = BotMainState.Following;
+                        state.orderState = BotOrderState.Bodyguard;
+                        state.protectedTarget = patient;
+                        state.anchorTarget = patient;
+                        state.aimTarget = patient;
+                        state.threatTarget = null;
+                        state.pendingThreatTarget = null;
+                        state.ThreatPriority = int.MaxValue;
+                        state.PendingThreatPriority = int.MaxValue;
+                        state.ThreatExpireTime = -999f;
+                        if (changed)
+                        {
+                            state.OrderIssued = false;
+                            state.LastOrderTime = -999f;
+                        }
+                        ClearDirectorPushTarget(state);
+                        continue;
+                    }
+                }
 
                 int pushThreshold = GetLaneProgressAtNearestNode(
                     bot.TeamNum, state.assignedLane, guardian.Position, ziplineNodes);
@@ -2025,13 +2171,23 @@ namespace deadlockShit
             // next game frame (the bodyguard cooldown can switch it back to shooting).
             if (!MeleeAttacksEnabled) state.MeleePressUntil = -999f;
 
-            if (MeleeAttacksEnabled && GlobalVars.CurTime < state.MeleePressUntil)
+            if (!state.NurseHealingMode && MeleeAttacksEnabled && GlobalVars.CurTime < state.MeleePressUntil)
             {
                 var baseCmd = cmd.Base ??= new CBaseUserCmdPB();
                 var buttons = baseCmd.ButtonsPb ??= new CInButtonStatePB();
                 buttons.Buttonstate1 |= (ulong)InputButton.Weapon1;
             }
-            else if (state.secondaryState.HasFlag(BotSecState.Shooting)
+            else if (state.NurseHealingMode && state.mainState != BotMainState.Retreating
+                && !(GlobalVars.CurTime < state.AbilityPressUntil
+                    && state.PendingAbilityName != null
+                    && !string.Equals(state.PendingAbilityName, "ability_nurse_healing_needles", StringComparison.OrdinalIgnoreCase))
+                && state.hasLineOfSight)
+            {
+                var baseCmd = cmd.Base ??= new CBaseUserCmdPB();
+                var buttons = baseCmd.ButtonsPb ??= new CInButtonStatePB();
+                buttons.Buttonstate1 |= (ulong)InputButton.Attack;
+            }
+            else if (!state.NurseHealingMode && state.secondaryState.HasFlag(BotSecState.Shooting)
                 && state.hasLineOfSight)
             {
                 var baseCmd = cmd.Base ??= new CBaseUserCmdPB();
@@ -2633,6 +2789,50 @@ namespace deadlockShit
             state.secondaryState |= BotSecState.Moving;
         }
 
+        private void UpdateNurseHealingStrafeGoal(CCitadelPlayerPawn bot, BotState state, float now)
+        {
+            var target = state.NurseHealingAssignment && state.NurseHealingTargetHandle != 0
+                ? CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.NurseHealingTargetHandle)
+                : null;
+            if (state.TowerRetreatUntil > now || target == null || !target.IsValid
+                || target.Health <= 0 || target.TeamNum != bot.TeamNum)
+            {
+                state.NurseHealingStrafeGoal = null;
+                state.NurseHealingStrafeGoalStartedAt = -1f;
+                state.NurseHealingStrafeTargetHandle = 0;
+                return;
+            }
+
+            if (state.NurseHealingStrafeTargetHandle != target.EntityHandle)
+            {
+                state.NurseHealingStrafeTargetHandle = target.EntityHandle;
+                state.NurseHealingStrafeGoal = null;
+            }
+
+            bool reached = state.NurseHealingStrafeGoal.HasValue
+                && Vector3.DistanceSquared(bot.Position, state.NurseHealingStrafeGoal.Value) <= 45f * 45f;
+            bool timedOut = NavGoalTimeout > 0f && state.NurseHealingStrafeGoalStartedAt >= 0f
+                && now - state.NurseHealingStrafeGoalStartedAt >= NavGoalTimeout;
+            if (!state.NurseHealingStrafeGoal.HasValue || reached || timedOut)
+            {
+                float angle = MathF.Atan2(bot.Position.Y - target.Position.Y, bot.Position.X - target.Position.X);
+                angle += (65f + Random.Shared.NextSingle() * 65f) * (MathF.PI / 180f)
+                    * (Random.Shared.Next(0, 2) == 0 ? -1f : 1f);
+                float radius = EnemyStrafeOrbitMinRadius
+                    + Random.Shared.NextSingle() * (EnemyStrafeOrbitMaxRadius - EnemyStrafeOrbitMinRadius);
+                state.NurseHealingStrafeGoal = target.Position + new Vector3(
+                    MathF.Cos(angle) * radius,
+                    MathF.Sin(angle) * radius,
+                    0f);
+                state.NurseHealingStrafeGoalStartedAt = now;
+                state.OrderIssued = false;
+                state.LastOrderTime = -999f;
+                state.FalseRun = 0;
+            }
+
+            state.secondaryState |= BotSecState.Moving;
+        }
+
         private static Vector3 GetRandomHorizontalDirection()
         {
             float angle = Random.Shared.NextSingle() * (MathF.PI * 2f);
@@ -3155,8 +3355,170 @@ namespace deadlockShit
             state.AbilityTargetStamina = target?.GetStamina() ?? 0f;
         }
 
+        private void UpdateNurseHealingMode(CCitadelPlayerPawn bot, BotState state, float now)
+        {
+            if (bot.HeroID != Heroes.Nurse)
+            {
+                state.NurseHealingMode = false;
+                state.NurseHealingAssignment = false;
+                state.NurseHealingTargetHandle = 0;
+                return;
+            }
+
+            bool equipped = IsNurseHealingNeedlesActive(bot);
+            bool activationPending = string.Equals(
+                state.PendingAbilityName,
+                "ability_nurse_healing_needles",
+                StringComparison.OrdinalIgnoreCase)
+                && now < state.PendingAbilityVerifyAt;
+            state.NurseHealingMode = equipped || activationPending;
+
+            var needyTeammate = GetNurseHealingTarget(bot, state);
+            if (needyTeammate != null)
+                state.NurseHealingTargetHandle = needyTeammate.EntityHandle;
+            state.NurseHealingAssignment = state.NurseHealingMode || needyTeammate != null;
+
+            if (equipped && state.NurseHealingTargetHandle != 0)
+            {
+                var target = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.NurseHealingTargetHandle);
+                if (target == null || !target.IsValid || target.Health <= 0
+                    || target.TeamNum != bot.TeamNum || target.EntityHandle == bot.EntityHandle)
+                    state.NurseHealingTargetHandle = 0;
+            }
+
+            if (state.NurseHealingAssignment && state.mainState != BotMainState.Retreating)
+            {
+                var target = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.NurseHealingTargetHandle);
+                bool changed = state.mainState != BotMainState.Following
+                    || state.orderState != BotOrderState.Bodyguard
+                    || state.anchorTarget?.EntityHandle != target?.EntityHandle;
+                state.mainState = BotMainState.Following;
+                state.orderState = BotOrderState.Bodyguard;
+                state.protectedTarget = target;
+                state.anchorTarget = target;
+                state.aimTarget = target;
+                state.threatTarget = null;
+                state.pendingThreatTarget = null;
+                state.ThreatPriority = int.MaxValue;
+                state.PendingThreatPriority = int.MaxValue;
+                state.ThreatExpireTime = -999f;
+                ClearDirectorPushTarget(state);
+                if (changed)
+                {
+                    state.OrderIssued = false;
+                    state.LastOrderTime = -999f;
+                }
+            }
+        }
+
+        private CCitadelPlayerPawn? GetNurseHealingTarget(CCitadelPlayerPawn bot, BotState state)
+        {
+            float threshold = Math.Clamp(NurseHealThresholdPercent, 1f, 100f) / 100f;
+            return state.NearbyTeammates
+                .Where(teammate => teammate.IsValid && teammate.Health > 0
+                    && teammate.MaxHealth > 0
+                    && teammate.Health / (float)teammate.GetMaxHealth() <= threshold)
+                .OrderBy(teammate => teammate.Health / (float)Math.Max(1, teammate.GetMaxHealth()) < 0.30f ? 0 : 1)
+                .ThenBy(teammate => teammate.Health / (float)Math.Max(1, teammate.GetMaxHealth()))
+                .ThenBy(teammate => Vector3.DistanceSquared(bot.Position, teammate.Position))
+                .FirstOrDefault();
+        }
+
+        private static bool IsNurseHealingNeedlesActive(CCitadelPlayerPawn bot)
+        {
+            var ability = bot.AbilityComponent.FindAbilityByName("ability_nurse_healing_needles");
+            return ability?.ToggleState == true
+                || bot.ModifierProp?.HasModifier("modifier_nurse_healing_needles_equipped") == true;
+        }
+
+        private static bool HasNurseHealingNeedlesChargeProgress(CCitadelBaseAbility ability)
+        {
+            if (ability.RemainingCharges > 0)
+                return true;
+            if (ability.MaxCharges <= 0)
+                return false;
+
+            try
+            {
+                float rechargeStart = ability.GetField<float>(
+                    "CCitadelBaseAbility"u8,
+                    "m_flChargeRechargeStart"u8);
+                float rechargeEnd = ability.GetField<float>(
+                    "CCitadelBaseAbility"u8,
+                    "m_flChargeRechargeEnd"u8);
+                return rechargeStart > 0f && rechargeEnd > rechargeStart;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void EnsureBotAbilitiesUpgraded(
+            CCitadelPlayerPawn bot,
+            BotState state,
+            float now)
+        {
+            if (state.AbilitiesFullyUpgraded || now < state.NextAbilityUpgradeCheck)
+                return;
+
+            state.NextAbilityUpgradeCheck = now + 0.5f;
+            int found = 0;
+            foreach (var ability in bot.AbilityComponent.Abilities)
+            {
+                if (ability.AbilitySlot is not (EAbilitySlot.Signature1
+                    or EAbilitySlot.Signature2
+                    or EAbilitySlot.Signature3))
+                    continue;
+
+                found++;
+                if (ability.UpgradeBits != 0b11111)
+                    ability.UpgradeBits = 0b11111;
+            }
+
+            // Ability entities can appear after player_hero_changed; retry until
+            // all three non-ultimate signature slots are present.
+            state.AbilitiesFullyUpgraded = found >= 3;
+        }
+
         private void UpdateAbilityUsage(CCitadelPlayerPawn bot, BotState state, float now)
         {
+            bool isNurse = bot.HeroID == Heroes.Nurse;
+            bool healingNeedlesEquipped = isNurse
+                && IsNurseHealingNeedlesActive(bot);
+            var nurseTarget = isNurse ? GetNurseHealingTarget(bot, state) : null;
+            var currentHealingTarget = isNurse && state.NurseHealingTargetHandle != 0
+                ? CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.NurseHealingTargetHandle)
+                : null;
+            bool cancelHealingNeedles = healingNeedlesEquipped
+                && (currentHealingTarget == null || !currentHealingTarget.IsValid || currentHealingTarget.Health <= 0
+                    || nurseTarget == null
+                    || Vector3.DistanceSquared(bot.Position, currentHealingTarget.Position) > 1200f * 1200f);
+            if (cancelHealingNeedles)
+            {
+                state.PendingAbilityButton = InputButton.Ability3;
+                state.PendingAbilityName = null;
+                state.AbilityPressUntil = now + 0.1f;
+                state.NurseHealingMode = true;
+                state.NextAbilityDecisionTime = now + 0.5f;
+                return;
+            }
+
+            if (healingNeedlesEquipped && currentHealingTarget != null && currentHealingTarget.IsValid)
+            {
+                state.NurseHealingMode = true;
+                if (nurseTarget != null && currentHealingTarget.Health / (float)Math.Max(1, currentHealingTarget.GetMaxHealth())
+                    > Math.Clamp(NurseHealThresholdPercent, 1f, 100f) / 100f)
+                    state.NurseHealingTargetHandle = nurseTarget.EntityHandle;
+                else
+                    state.NurseHealingTargetHandle = currentHealingTarget.EntityHandle;
+                bool usingOtherNurseAbility = now < state.AbilityPressUntil
+                    && state.PendingAbilityName != null
+                    && !string.Equals(state.PendingAbilityName, "ability_nurse_healing_needles", StringComparison.OrdinalIgnoreCase);
+                if (!usingOtherNurseAbility)
+                    state.aimTarget = CBaseEntity.FromHandle<CCitadelPlayerPawn>(state.NurseHealingTargetHandle);
+            }
+
             if (state.mainState == BotMainState.Retreating)
                 return;
 
@@ -3174,17 +3536,19 @@ namespace deadlockShit
                 state.PendingAbilityVerifyAt = -999f;
                 state.NextAbilityDecisionTime = now + 0.5f;
             }
-            if (now < state.NextAbilityDecisionTime || now < state.AbilityPressUntil
-                || !state.AbilityTargetHasLineOfSight)
+            if (now < state.NextAbilityDecisionTime || now < state.AbilityPressUntil)
                 return;
-
-            var target = state.threatTarget?.As<CCitadelPlayerPawn>();
-            if (target == null || !target.IsValid || target.Health <= 0) return;
 
             var available = bot.AbilityComponent.Abilities
                 .Where(ability => ability.IsValid && !ability.IsItem && !ability.IsWeapon
                     && ability.IsUnlocked
-                    && (ability.RemainingCharges > 0 || !ability.IsOnCooldown)
+                    && !(healingNeedlesEquipped && string.Equals(
+                        ability.AbilityName,
+                        "ability_nurse_healing_needles",
+                        StringComparison.OrdinalIgnoreCase))
+                    && (isNurse && string.Equals(ability.AbilityName, "ability_nurse_healing_needles", StringComparison.OrdinalIgnoreCase)
+                        ? HasNurseHealingNeedlesChargeProgress(ability)
+                        : ability.RemainingCharges > 0 || !ability.IsOnCooldown)
                     && GetAbilityInputButton(ability.AbilitySlot) != InputButton.None)
                 .ToList();
             if (available.Count == 0)
@@ -3199,11 +3563,47 @@ namespace deadlockShit
                 return;
             }
 
-            var selected = available[Random.Shared.Next(available.Count)];
+            var selected = isNurse && nurseTarget != null
+                ? available.FirstOrDefault(ability => string.Equals(
+                    ability.AbilityName,
+                    "ability_nurse_healing_needles",
+                    StringComparison.OrdinalIgnoreCase))
+                    ?? available[Random.Shared.Next(available.Count)]
+                : available[Random.Shared.Next(available.Count)];
             AbilityUsagePolicy? policy = null;
             if (_abilityUsageByHero.TryGetValue(bot.HeroID, out var heroPolicies))
                 heroPolicies.TryGetValue(selected.AbilityName, out policy);
             policy ??= new AbilityUsagePolicy();
+
+            CBaseEntity? target = SelectAbilityTarget(bot, state, policy);
+            if (target == null || !target.IsValid || target.Health <= 0)
+            {
+                state.NextAbilityDecisionTime = now + 0.5f;
+                return;
+            }
+
+            if (policy.Toggle && (bot.HeroID != Heroes.Nurse || nurseTarget == null))
+            {
+                state.NextAbilityDecisionTime = now + 0.5f;
+                return;
+            }
+            if (policy.Toggle)
+                target = nurseTarget!;
+
+            Vector3 aimPoint = GetAbilityAimPoint(target, policy.AimPoint);
+            if (policy.Predictive && AbilityPredictionDistance > 0f)
+            {
+                Vector3 velocity = target.AbsVelocity;
+                velocity.Z = 0f;
+                if (velocity.LengthSquared() > 1f)
+                    aimPoint += Vector3.Normalize(velocity) * AbilityPredictionDistance;
+            }
+            if (policy.RequiresLineOfSight && !HasLineOfSight(bot, target, aimPoint))
+            {
+                state.NextAbilityDecisionTime = now + 0.5f;
+                return;
+            }
+
             if (state.NearbyTeammates.Count < policy.MinimumTeammates
                 || state.NearbyFriendlyTroopers.Count < policy.MinimumFriendlyTroopers
                 || state.NearbyEnemies.Count < policy.MinimumEnemies
@@ -3216,13 +3616,71 @@ namespace deadlockShit
 
             state.aimTarget = target;
             state.AimAtHead = policy.AimAtHead;
+            state.AbilityAimOverride = aimPoint;
             state.NextAimPartRollTime = now + 0.2f;
             state.PendingAbilityButton = GetAbilityInputButton(selected.AbilitySlot);
             state.PendingAbilityName = selected.AbilityName;
             state.PendingAbilityChargesBefore = selected.RemainingCharges;
             state.AbilityPressUntil = now + 0.1f;
             state.PendingAbilityVerifyAt = now + 0.35f;
+            if (policy.Toggle && target is CCitadelPlayerPawn healingTeammate)
+            {
+                state.NurseHealingTargetHandle = healingTeammate.EntityHandle;
+                state.NurseHealingMode = true;
+                state.NurseHealingAssignment = true;
+                state.mainState = BotMainState.Following;
+                state.orderState = BotOrderState.Bodyguard;
+                state.protectedTarget = healingTeammate;
+                state.anchorTarget = healingTeammate;
+                state.aimTarget = healingTeammate;
+                state.threatTarget = null;
+                state.pendingThreatTarget = null;
+                state.ThreatPriority = int.MaxValue;
+                state.PendingThreatPriority = int.MaxValue;
+                state.ThreatExpireTime = -999f;
+                state.OrderIssued = false;
+            }
             state.NextAbilityDecisionTime = now + 1f;
+        }
+
+        private static CBaseEntity? SelectAbilityTarget(
+            CCitadelPlayerPawn bot,
+            BotState state,
+            AbilityUsagePolicy policy)
+        {
+            static T? Nearest<T>(CCitadelPlayerPawn source, IEnumerable<T> candidates)
+                where T : CBaseEntity
+                => candidates.Where(entity => entity.IsValid && entity.Health > 0)
+                    .OrderBy(entity => Vector3.DistanceSquared(source.Position, entity.Position))
+                    .FirstOrDefault();
+
+            return policy.TargetKind switch
+            {
+                AbilityTargetKind.EnemyHero => Nearest(bot, state.NearbyEnemies),
+                AbilityTargetKind.FriendlyHero => Nearest(bot, state.NearbyTeammates),
+                AbilityTargetKind.FriendlyTrooper => Nearest(bot, state.NearbyFriendlyTroopers),
+                AbilityTargetKind.FriendlyTrooperThenHero =>
+                    (CBaseEntity?)Nearest(bot, state.NearbyFriendlyTroopers)
+                    ?? Nearest(bot, state.NearbyTeammates),
+                _ => null
+            };
+        }
+
+        private static Vector3 GetAbilityAimPoint(CBaseEntity target, AbilityAimPoint aimPoint)
+        {
+            if (target.Collision != null)
+            {
+                var mins = target.Collision.WorldMins;
+                var maxs = target.Collision.WorldMaxs;
+                var center = (mins + maxs) * 0.5f;
+                return aimPoint == AbilityAimPoint.Feet
+                    ? new Vector3(center.X, center.Y, mins.Z + 2f)
+                    : center;
+            }
+
+            return target.Position + (aimPoint == AbilityAimPoint.Feet
+                ? new Vector3(0f, 0f, 2f)
+                : new Vector3(0f, 0f, 40f));
         }
 
         private static InputButton GetAbilityInputButton(EAbilitySlot slot) => slot switch
@@ -3347,6 +3805,9 @@ namespace deadlockShit
 
         private Vector3? GetLookAtPosition(BotState state)
         {
+            if (GlobalVars.CurTime < state.AbilityPressUntil && state.AbilityAimOverride.HasValue)
+                return state.AbilityAimOverride;
+
             // Use aimTarget directly (which switches between threatTarget, anchorTarget, or crates)
             var target = state.aimTarget;
 
